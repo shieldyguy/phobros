@@ -2,17 +2,11 @@ import SwiftUI
 
 @main
 struct PhobrosApp: App {
-    @StateObject private var probe = AudioProbe(context: "app")
+    @StateObject private var model = OverdubModel()
 
     var body: some Scene {
         WindowGroup {
-            ProbeView(probe: probe,
-                      sendLog: nil,
-                      sendTake: nil)
-                .task {
-                    probe.configureSession()
-                    probe.report()
-                }
+            OverdubView(model: model, onSend: nil)
         }
     }
 }
