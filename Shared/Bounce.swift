@@ -1,12 +1,20 @@
 import AVFoundation
 import UIKit
 
-/// Throwaway working files. Cleared whenever a new base is opened; iOS may purge it too.
+/// Throwaway working files. Cleared whenever a new base is opened, and only then: it lives in
+/// Application Support (not Caches) so iOS can't purge a take out from under you mid-session.
 enum Scratch {
     static let dir: URL = {
-        let d = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("phobros-scratch")
+        var d = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("phobros-work")
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        var v = URLResourceValues()
+        v.isExcludedFromBackup = true
+        try? d.setResourceValues(v)
+        // Old location from earlier builds.
+        let old = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("phobros-scratch")
+        try? FileManager.default.removeItem(at: old)
         return d
     }()
 
@@ -71,8 +79,9 @@ enum Bounce {
     /// track for the whole file runs off its end, and that is what breaks an export.
     /// Nothing to insert means no track at all (an empty track is its own way to fail).
     private static func lay(_ src: AVAssetTrack, _ want: CMTimeRange, at: CMTime, in comp: AVMutableComposition,
-                            _ type: AVMediaType) async throws -> (track: AVMutableCompositionTrack, range: CMTimeRange)? {
-        let have = try await src.load(.timeRange)
+                            _ type: AVMediaType, label: String = "track") async throws -> (track: AVMutableCompositionTrack, range: CMTimeRange)? {
+        let have: CMTimeRange
+        do { have = try await src.load(.timeRange) } catch { throw labeled(label, error) }
         let r = have.intersection(want)
         guard r.isValid, r.start.isNumeric, r.duration.isNumeric, r.duration > .zero else { return nil }
         guard let dst = comp.addMutableTrack(withMediaType: type, preferredTrackID: kCMPersistentTrackID_Invalid) else {
@@ -83,9 +92,20 @@ enum Bounce {
             try dst.insertTimeRange(r, of: src, at: start)
         } catch {
             comp.removeTrack(dst)
-            throw error
+            throw labeled(label, error)
         }
         return (dst, CMTimeRange(start: start, duration: r.duration))
+    }
+
+    /// Names which input broke, so a failure message points somewhere: "take audio 0 > AVFoundation -11800 > …".
+    static func labeled(_ label: String, _ error: Error) -> NSError {
+        NSError(domain: label, code: 0, userInfo: [NSUnderlyingErrorKey: error as NSError])
+    }
+
+    private static func requireFile(_ url: URL, _ label: String) throws {
+        guard url.isFileURL, FileManager.default.fileExists(atPath: url.path) else {
+            throw NSError(domain: "missing " + label, code: 0)
+        }
     }
 
     /// `audio: false` gives a picture-only composition for the preview player (AudioRig plays the sound).
@@ -93,6 +113,9 @@ enum Bounce {
     /// uses it in place of the source's own audio track, so no codec or channel layout can trip it.
     static func build(_ p: Pass, audio: Bool = true, baseSound: URL? = nil) async throws -> Built {
         let comp = AVMutableComposition()
+        try requireFile(p.takeURL, "take video")
+        if let u = p.takeAudioURL { try requireFile(u, "take audio") }
+        if case .video(let u) = p.base { try requireFile(u, "base video") }
         let take = AVURLAsset(url: p.takeURL)
         let takeDur = try await take.load(.duration)
         var from = CMTime.zero
@@ -134,7 +157,7 @@ enum Bounce {
             guard baseDur.isNumeric else { throw PhobrosError.exportFailed }
             let whole = CMTimeRange(start: .zero, duration: baseDur)
             if let t = try await base.loadTracks(withMediaType: .video).first,
-               let got = try await lay(t, whole, at: .zero, in: comp, .video) {
+               let got = try await lay(t, whole, at: .zero, in: comp, .video, label: "base video") {
                 bv = got.track
                 bvRange = got.range
                 bSrc = t
@@ -162,7 +185,8 @@ enum Bounce {
         var tSrc: AVAssetTrack?
         var tvRange: CMTimeRange?
         if let t = try await take.loadTracks(withMediaType: .video).first,
-           let got = try await lay(t, CMTimeRange(start: from, duration: takeLen), at: at, in: comp, .video) {
+           let got = try await lay(t, CMTimeRange(start: from, duration: takeLen), at: at, in: comp, .video,
+                                  label: "take video") {
             tv = got.track
             tvRange = got.range
             takeRange = got.range
@@ -170,7 +194,8 @@ enum Bounce {
         }
         var aRange = CMTimeRange(start: aAt, duration: aLen)
         if audio, let t = aSrc,
-           let got = try await lay(t, CMTimeRange(start: aFrom, duration: aLen), at: aAt, in: comp, .audio) {
+           let got = try await lay(t, CMTimeRange(start: aFrom, duration: aLen), at: aAt, in: comp, .audio,
+                                  label: "take audio") {
             ta = got.track
             aRange = got.range
         }
