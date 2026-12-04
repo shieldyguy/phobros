@@ -112,7 +112,7 @@ final class AudioProbe: ObservableObject {
 
         let startHost = mach_absolute_time() + AVAudioTime.hostTime(forSeconds: 0.3)
         recorder.arm(atHost: startHost)
-        clickPlayer.scheduleBuffer(clicks, at: nil)
+        clickPlayer.scheduleBuffer(clicks, at: nil, options: [], completionHandler: nil)
         clickPlayer.play(at: AVAudioTime(hostTime: startHost))
 
         try? await Task.sleep(nanoseconds: UInt64((seconds + 0.6) * 1_000_000_000))
