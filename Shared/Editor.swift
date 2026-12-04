@@ -381,6 +381,11 @@ final class EditorModel: ObservableObject {
 
     var cameraReady: Bool { captureReady }
 
+    func flipCamera() {
+        guard captureReady, phase != .recording else { return }
+        capture.switchCamera()
+    }
+
     // MARK: Recording
 
     /// Punch in. A rolling transport is left alone: the take is placed on whatever timeline is
@@ -918,6 +923,17 @@ struct EditorView: View {
                     .frame(width: 96, height: 160)
                     .clipShape(RoundedRectangle(cornerRadius: 10))
                     .padding(8)
+            }
+            if model.cameraReady && model.phase != .recording {
+                Button { model.flipCamera() } label: {
+                    Image(systemName: "arrow.triangle.2.circlepath.camera")
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(.white)
+                        .padding(10)
+                        .background(.black.opacity(0.35), in: Circle())
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
             }
             if model.phase == .working {
                 ProgressView().tint(.white).frame(maxWidth: .infinity, maxHeight: .infinity)

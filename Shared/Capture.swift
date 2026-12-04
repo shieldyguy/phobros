@@ -25,19 +25,48 @@ final class TakeCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
         defer { session.commitConfiguration() }
         session.automaticallyConfiguresApplicationAudioSession = false
         if session.canSetSessionPreset(.hd1920x1080) { session.sessionPreset = .hd1920x1080 }
-        guard let cam = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front) else {
-            throw PhobrosError.noCamera
-        }
-        let camIn = try AVCaptureDeviceInput(device: cam)
-        if session.canAddInput(camIn) { session.addInput(camIn) }
+        try attachCamera(.back)
         videoOut.setSampleBufferDelegate(self, queue: queue)
         if session.canAddOutput(videoOut) { session.addOutput(videoOut) }
-        if let c = videoOut.connection(with: .video) {
-            if c.isVideoRotationAngleSupported(90) { c.videoRotationAngle = 90 }
-            if c.isVideoMirroringSupported {
-                c.automaticallyAdjustsVideoMirroring = false
-                c.isVideoMirrored = true
-            }
+        orientConnection()
+    }
+
+    private var camInput: AVCaptureDeviceInput?
+    /// Rear by default; the front camera is a tap away.
+    private(set) var position: AVCaptureDevice.Position = .back
+
+    private func attachCamera(_ pos: AVCaptureDevice.Position) throws {
+        guard let cam = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: pos) else {
+            throw PhobrosError.noCamera
+        }
+        let input = try AVCaptureDeviceInput(device: cam)
+        let old = camInput
+        if let old { session.removeInput(old) }
+        if session.canAddInput(input) {
+            session.addInput(input)
+            camInput = input
+            position = pos
+        } else if let old, session.canAddInput(old) {
+            session.addInput(old)
+        }
+    }
+
+    /// Portrait frames; mirrored only for the front camera, like the Camera app.
+    private func orientConnection() {
+        guard let c = videoOut.connection(with: .video) else { return }
+        if c.isVideoRotationAngleSupported(90) { c.videoRotationAngle = 90 }
+        if c.isVideoMirroringSupported {
+            c.automaticallyAdjustsVideoMirroring = false
+            c.isVideoMirrored = position == .front
+        }
+    }
+
+    func switchCamera() {
+        queue.async {
+            self.session.beginConfiguration()
+            try? self.attachCamera(self.position == .back ? .front : .back)
+            self.orientConnection()
+            self.session.commitConfiguration()
         }
     }
 

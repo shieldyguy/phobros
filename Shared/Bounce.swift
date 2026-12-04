@@ -170,6 +170,13 @@ enum Bounce {
                        let d = try? await pcm.load(.duration), d.isNumeric,
                        let got = try? await lay(t, CMTimeRange(start: .zero, duration: d), at: .zero, in: comp, .audio) {
                         ba = got.track
+                    } else if let wav = try? AudioConvert.wav(u) {
+                        let w = AVURLAsset(url: wav)
+                        if let t = try? await w.loadTracks(withMediaType: .audio).first,
+                           let d = try? await w.load(.duration), d.isNumeric,
+                           let got = try? await lay(t, CMTimeRange(start: .zero, duration: d), at: .zero, in: comp, .audio) {
+                            ba = got.track
+                        }
                     }
                 }
                 if ba == nil, let t = try? await base.loadTracks(withMediaType: .audio).first,
@@ -193,11 +200,23 @@ enum Bounce {
             tSrc = t
         }
         var aRange = CMTimeRange(start: aAt, duration: aLen)
-        if audio, let t = aSrc,
-           let got = try await lay(t, CMTimeRange(start: aFrom, duration: aLen), at: aAt, in: comp, .audio,
-                                  label: "take audio") {
-            ta = got.track
-            aRange = got.range
+        if audio, let t = aSrc {
+            let want = CMTimeRange(start: aFrom, duration: aLen)
+            do {
+                if let got = try await lay(t, want, at: aAt, in: comp, .audio, label: "take audio") {
+                    ta = got.track
+                    aRange = got.range
+                }
+            } catch {
+                // Some float PCM files won't go into a composition; plain 16-bit WAV of the same
+                // samples always does, with identical timing.
+                guard let u = p.takeAudioURL, let wav = try? AudioConvert.wav(u),
+                      let wt = try await AVURLAsset(url: wav).loadTracks(withMediaType: .audio).first else { throw error }
+                if let got = try await lay(wt, want, at: aAt, in: comp, .audio, label: "take audio wav") {
+                    ta = got.track
+                    aRange = got.range
+                }
+            }
         }
         // The bounce is exactly as long as what is in it; the preview has no sound tracks, so its
         // timeline is worked out from where the sound would be.
@@ -611,6 +630,33 @@ enum PictureLogic {
             } else {
                 out.append(Seg(start: s, end: e, mine: mine))
             }
+        }
+        return out
+    }
+}
+
+enum AudioConvert {
+    /// Same samples, same rate, as interleaved 16-bit little-endian WAV.
+    static func wav(_ src: URL) throws -> URL {
+        let inF = try AVAudioFile(forReading: src)
+        let fmt = inF.processingFormat
+        let out = Scratch.file("pcm16-\(UUID().uuidString).wav")
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: fmt.sampleRate,
+            AVNumberOfChannelsKey: Int(fmt.channelCount),
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false,
+        ]
+        let outF = try AVAudioFile(forWriting: out, settings: settings,
+                                   commonFormat: fmt.commonFormat, interleaved: fmt.isInterleaved)
+        guard let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 32_768) else { throw PhobrosError.exportFailed }
+        while inF.framePosition < inF.length {
+            try inF.read(into: buf)
+            if buf.frameLength == 0 { break }
+            try outF.write(from: buf)
         }
         return out
     }
