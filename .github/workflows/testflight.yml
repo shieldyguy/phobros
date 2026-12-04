@@ -37,6 +37,7 @@ jobs:
           XC=$(ls -d /Applications/Xcode_*.app | grep -vi beta | sort -V | tail -1)
           echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
           echo "Using $XC"
+          echo "xcode=$(/usr/libexec/PlistBuddy -c 'Print :ProductBuildVersion' "$XC/Contents/version.plist")" >> "$GITHUB_OUTPUT"
 
           # Prebuilt xcodegen straight from its release page (about a second); Homebrew as the fallback.
           if curl -fsSL --retry 2 -o "$RUNNER_TEMP/xcodegen.zip" \
@@ -73,6 +74,13 @@ jobs:
           # A signed archive on a fresh runner makes a new "Created via API" development cert and
           # Apple caps how many can exist, so clear any left from earlier runs.
           python3 scripts/ci_certs.py --delete
+
+      # Compiled asset catalogs from earlier runs; see scripts/actool_cache.py.
+      - uses: actions/cache@v4
+        if: steps.setup.outputs.ready == 'true'
+        with:
+          path: ~/Library/Caches/actool-cache
+          key: actool-${{ steps.setup.outputs.xcode }}-${{ hashFiles('**/*.xcassets/**', 'project.yml', 'scripts/actool_cache.py') }}
 
       - name: Archive and export
         if: steps.setup.outputs.ready == 'true'
@@ -130,13 +138,24 @@ jobs:
           }
           rm -f "$RUNNER_TEMP/ExportOptions.plist"
 
+          # On a fresh runner the asset catalog compiler waits on CoreSimulator, anywhere from 8 seconds
+          # to 2 minutes, to rebuild icons that have not changed. Hand Xcode a stand-in that replays
+          # the previous result when the catalogs, arguments and Xcode are the same.
+          FAST=(CODE_SIGNING_ALLOWED=NO)
+          if PY=$(command -v python3); then
+            printf '#!/bin/sh\nexec "%s" "%s" --real "%s" --cache "%s" -- "$@"\n' "$PY" "$GITHUB_WORKSPACE/scripts/actool_cache.py" \
+              "$DEVELOPER_DIR/usr/bin/actool" "$HOME/Library/Caches/actool-cache" > "$RUNNER_TEMP/actool"
+            chmod +x "$RUNNER_TEMP/actool"
+            FAST+=(ASSETCATALOG_EXEC="$RUNNER_TEMP/actool")
+          fi
+
           # Fast path: compile without signing and let the export sign once for the store. That skips
           # making a development cert and profiles on every run. An archive signed that way carries no
           # entitlements, so anything that declares some takes the signed path.
           if [ "$SLOW_PATH" != true ] && [ -z "$(find . -name '*.entitlements' -not -path './.git/*' | head -1)" ] && ! grep -q ENTITLEMENTS project.yml; then
             SECONDS=0
-            if archive unsigned CODE_SIGNING_ALLOWED=NO && export_ipa; then
-              echo "Unsigned archive + export took ${SECONDS}s"
+            if archive unsigned "${FAST[@]}" && export_ipa; then
+              echo "Unsigned archive + export took ${SECONDS}s; asset catalog cache:" $(cut -c1-4 "$HOME/Library/Caches/actool-cache.log" 2>/dev/null | sort | uniq -c)
               exit 0
             fi
             echo "Unsigned archive path failed after ${SECONDS}s, falling back to a signed archive"

@@ -14,7 +14,7 @@ Same probe screen runs in the app and in the iMessage extension, so the two can 
 
 No local Xcode. Every push to `main` builds on GitHub's macOS runners (`xcodegen` generates the project from `project.yml`) and uploads to TestFlight, about a minute from push to "Upload succeeded"; Apple then takes a couple more minutes to process the build.
 
-How it stays fast: one compile (the archive), unsigned, signed once at export; the ipa goes up through the App Store Connect Build Uploads API (`scripts/upload_build.py`) instead of Xcode's uploader. If either shortcut fails the run falls back to a development-signed archive and Xcode's uploader on its own. To force that route, run the workflow by hand with `slow_path` ticked. Adding an `.entitlements` file switches to the signed archive automatically.
+How it stays fast: one compile (the archive), unsigned, signed once at export; the ipa goes up through the App Store Connect Build Uploads API (`scripts/upload_build.py`) instead of Xcode's uploader; compiled asset catalogs are cached between runs (`scripts/actool_cache.py`), since Xcode's asset compiler is the slowest thing on a fresh runner. If a shortcut fails the run falls back to a development-signed archive and Xcode's uploader on its own. To force that route, run the workflow by hand with `slow_path` ticked. Adding an `.entitlements` file switches to the signed archive automatically.
 
 The "TestFlight status" workflow lists the latest builds, how they processed, and any errors Apple attached to an upload.
 

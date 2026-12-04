@@ -52,7 +52,7 @@ def digest(path):
 
 def log(what):
     try:
-        with open(os.path.join(cache, "log.txt"), "a") as f:
+        with open(cache.rstrip("/") + ".log", "a") as f:
             f.write(f"{what} {time.time() - t0:.1f}s {' '.join(a for a in args if a.startswith('--'))[:160]}\n")
     except OSError:
         pass
