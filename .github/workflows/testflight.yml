@@ -50,6 +50,15 @@ jobs:
             echo "ready=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Revoke last run's throwaway signing cert
+        if: steps.keys.outputs.ready == 'true'
+        run: |
+          # Each fresh runner makes a new "Created via API" development cert; Apple caps how many
+          # can exist, so clear the previous ones before this run makes its own.
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q pyjwt cryptography
+          "$RUNNER_TEMP/venv/bin/python" scripts/ci_certs.py --delete
+
       - name: Archive (signed)
         if: steps.keys.outputs.ready == 'true'
         run: |
