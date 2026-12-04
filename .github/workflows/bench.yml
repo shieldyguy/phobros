@@ -1,0 +1,34 @@
+name: Bench (temporary)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  bench:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup
+        run: |
+          XC=$(ls -d /Applications/Xcode_*.app | grep -vi beta | sort -V | tail -1)
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" https://github.com/yonaskolb/XcodeGen/releases/download/2.49.0/xcodegen.zip
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          "$RUNNER_TEMP/xcodegen/bin/xcodegen" generate
+      - name: Archive
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/a.log"
+          ( while sleep 10; do echo "=== ps $(date +%T)"; ps -Ao pcpu,etime,command -r | head -8 | cut -c1-220; done > "$RUNNER_TEMP/ps.log" 2>&1 & )
+          xcodebuild -project Phobros.xcodeproj -scheme Phobros -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/P.xcarchive" archive \
+            CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO 2>&1 | perl -pe 'BEGIN{$t=time} printf "[%3d] ", time-$t' > "$log"
+          echo "RESULT $(grep -E 'CompileAssetCatalogVariant' "$log" | head -1 | cut -c1-5) $(grep -E 'SwiftDriver ' "$log" | head -1 | cut -c1-5) $(grep 'ARCHIVE SUCCEEDED' "$log" | cut -c1-5)"
+          echo "--- gaps of 5s or more"
+          awk '{t=substr($0,2,3)+0; if (NR>1 && t-pt>=5) {print "GAP " t-pt "s after line " NR-1 ":"; print "   " substr(prev,1,300); print "   " substr($0,1,300)} pt=t; prev=$0}' "$log"
+          echo "--- ps samples"; cat "$RUNNER_TEMP/ps.log"
