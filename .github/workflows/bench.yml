@@ -10,9 +10,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        sample: [1, 2, 3, 4, 5]
+        sample: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/actool-cache
+          key: bench-actool-2-${{ matrix.sample }}
       - name: Setup
         run: |
           XC=$(ls -d /Applications/Xcode_*.app | grep -vi beta | sort -V | tail -1)
@@ -20,15 +24,28 @@ jobs:
           curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" https://github.com/yonaskolb/XcodeGen/releases/download/2.49.0/xcodegen.zip
           unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
           "$RUNNER_TEMP/xcodegen/bin/xcodegen" generate
+          printf '#!/bin/sh\nexec "%s" "%s" --real "%s" --cache "%s" -- "$@"\n' "$(command -v python3)" \
+            "$GITHUB_WORKSPACE/scripts/actool_cache.py" "$XC/Contents/Developer/usr/bin/actool" "$HOME/Library/Caches/actool-cache" > "$RUNNER_TEMP/actool"
+          chmod +x "$RUNNER_TEMP/actool"; cat "$RUNNER_TEMP/actool"
+          ls "$HOME/Library/Caches/actool-cache" 2>/dev/null | wc -l
       - name: Archive
         run: |
           set -o pipefail
-          log="$RUNNER_TEMP/a.log"
-          ( while sleep 10; do echo "=== ps $(date +%T)"; ps -Ao pcpu,etime,command -r | head -8 | cut -c1-220; done > "$RUNNER_TEMP/ps.log" 2>&1 & )
-          xcodebuild -project Phobros.xcodeproj -scheme Phobros -configuration Release \
-            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/P.xcarchive" archive \
-            CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO 2>&1 | perl -pe 'BEGIN{$t=time} printf "[%3d] ", time-$t' > "$log"
-          echo "RESULT $(grep -E 'CompileAssetCatalogVariant' "$log" | head -1 | cut -c1-5) $(grep -E 'SwiftDriver ' "$log" | head -1 | cut -c1-5) $(grep 'ARCHIVE SUCCEEDED' "$log" | cut -c1-5)"
-          echo "--- gaps of 5s or more"
-          awk '{t=substr($0,2,3)+0; if (NR>1 && t-pt>=5) {print "GAP " t-pt "s after line " NR-1 ":"; print "   " substr(prev,1,300); print "   " substr($0,1,300)} pt=t; prev=$0}' "$log"
-          echo "--- ps samples"; cat "$RUNNER_TEMP/ps.log"
+          build() {
+            log="$RUNNER_TEMP/$1.log"
+            xcodebuild -project Phobros.xcodeproj -scheme Phobros -configuration Release \
+              -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/$1.xcarchive" archive \
+              CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO ASSETCATALOG_EXEC="$RUNNER_TEMP/actool" 2>&1 | perl -pe 'BEGIN{$t=time} printf "[%3d] ", time-$t' > "$log"
+            echo "RESULT $1 $(grep -E 'CompileAssetCatalogVariant' "$log" | head -1 | cut -c1-5) $(grep -E 'SwiftDriver ' "$log" | head -1 | cut -c1-5) $(grep 'ARCHIVE SUCCEEDED' "$log" | cut -c1-5)"
+            awk '{t=substr($0,2,3)+0; if (NR>1 && t-pt>=4) {print "GAP " t-pt "s after line " NR-1 ":"; print "   " substr(prev,1,200); print "   " substr($0,1,200)} pt=t; prev=$0}' "$log"
+            (cd "$RUNNER_TEMP/$1.xcarchive/Products/Applications" && find . -type f | sort | xargs shasum -a 256) > "$RUNNER_TEMP/$1.sums"
+          }
+          build one
+          echo "--- actool command lines"; grep -E '/actool ' "$RUNNER_TEMP/one.log" | cut -c1-1800
+          echo "--- wrapper log"; cat "$HOME/Library/Caches/actool-cache/log.txt" || echo "NO WRAPPER LOG: ASSETCATALOG_EXEC not honoured"
+          rm -rf "$HOME/Library/Developer/Xcode/DerivedData"
+          build two
+          echo "--- wrapper log"; cat "$HOME/Library/Caches/actool-cache/log.txt" || true
+          echo "--- product differences between the two builds"; diff "$RUNNER_TEMP/one.sums" "$RUNNER_TEMP/two.sums" && echo IDENTICAL
+          cat "$RUNNER_TEMP/one.sums" | sed 's/^.\{56\}//'
+          rm -f "$HOME/Library/Caches/actool-cache/log.txt"
