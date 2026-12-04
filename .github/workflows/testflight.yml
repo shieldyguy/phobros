@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      slow_path:
+        description: "Use the old route: development-signed archive and Xcode's own uploader"
+        type: boolean
+        default: false
 
 concurrency:
   group: testflight
@@ -19,6 +24,7 @@ jobs:
       ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
       BUILD_NUMBER: ${{ github.run_number }}
+      SLOW_PATH: ${{ inputs.slow_path }}
       XCODEGEN_VERSION: 2.49.0
       XCODEGEN_SHA256: ae5598b33a19ad1e23e775d6648f97375c3529c970905f489358a21055b65e53
     steps:
@@ -30,7 +36,21 @@ jobs:
           # Newest release Xcode, chosen by environment instead of a sudo xcode-select.
           XC=$(ls -d /Applications/Xcode_*.app | grep -vi beta | sort -V | tail -1)
           echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$XC/Contents/Developer"
           echo "Using $XC"
+
+          # Everything Xcode needs is cold on a fresh runner and the first use of each tool is slow.
+          # Start pulling Xcode, the asset compiler, the Swift compiler and the SDK modules the app
+          # imports off disk now, in the background, so the archive step finds them warm.
+          (
+            mkdir -p "$RUNNER_TEMP/warm" && cd "$RUNNER_TEMP/warm"
+            xcodebuild -version &
+            xcrun actool "$GITHUB_WORKSPACE/App/Assets.xcassets" --compile . --platform iphoneos \
+              --minimum-deployment-target 17.0 --app-icon AppIcon --output-partial-info-plist warm.plist &
+            cat "$GITHUB_WORKSPACE"/{App,Shared,Messages}/*.swift | grep -E '^import [A-Za-z]+$' | sort -u > warm.swift
+            xcrun --sdk iphoneos swiftc -target arm64-apple-ios17.0 -O -wmo -c warm.swift -o warm.o &
+            wait
+          ) >/dev/null 2>&1 </dev/null &
 
           # Prebuilt xcodegen straight from its release page (about a second); Homebrew as the fallback.
           if curl -fsSL --retry 2 -o "$RUNNER_TEMP/xcodegen.zip" \
@@ -88,7 +108,6 @@ jobs:
             local log="$RUNNER_TEMP/$1.log"; shift
             if "$@" 2>&1 | perl -pe 'BEGIN{$t=time} printf "[%3d] ", time-$t' > "$log"; then
               grep -E '^\[ *[0-9]+\] (SwiftDriver |SwiftCompile|Ld |CodeSign|GenerateDSYM|CompileAssetCatalogVariant|[^ ].*(warning|error):|\*\* |    Signing Identity|    Provisioning Profile)' "$log" | cut -c1-180 || true
-              echo "--- timeline (first line of each second)"; awk '{k=substr($0,1,5)} k!=p {print substr($0,1,150); p=k}' "$log"
             else
               tail -n 200 "$log"; return 1
             fi
@@ -125,21 +144,10 @@ jobs:
           }
           rm -f "$RUNNER_TEMP/ExportOptions.plist"
 
-          # xcodebuild spends its first seconds starting up on a cold machine. Use them to pull the
-          # asset compiler, the Swift compiler and the SDK modules the app imports off disk.
-          (
-            mkdir -p "$RUNNER_TEMP/warm" && cd "$RUNNER_TEMP/warm"
-            xcrun actool "$GITHUB_WORKSPACE/App/Assets.xcassets" --compile . --platform iphoneos \
-              --minimum-deployment-target 17.0 --app-icon AppIcon --output-partial-info-plist warm.plist &
-            cat "$GITHUB_WORKSPACE"/{App,Shared,Messages}/*.swift | grep -E '^import [A-Za-z]+$' | sort -u > warm.swift
-            xcrun --sdk iphoneos swiftc -target arm64-apple-ios17.0 -O -wmo -c warm.swift -o warm.o &
-            wait
-          ) >/dev/null 2>&1 &
-
           # Fast path: compile without signing and let the export sign once for the store. That skips
           # making a development cert and profiles on every run. An archive signed that way carries no
           # entitlements, so anything that declares some takes the signed path.
-          if [ -z "$(find . -name '*.entitlements' -not -path './.git/*' | head -1)" ] && ! grep -q ENTITLEMENTS project.yml; then
+          if [ "$SLOW_PATH" != true ] && [ -z "$(find . -name '*.entitlements' -not -path './.git/*' | head -1)" ] && ! grep -q ENTITLEMENTS project.yml; then
             SECONDS=0
             if archive unsigned CODE_SIGNING_ALLOWED=NO && export_ipa; then
               echo "Unsigned archive + export took ${SECONDS}s"
@@ -155,8 +163,8 @@ jobs:
         if: steps.setup.outputs.ready == 'true'
         run: |
           set -o pipefail
-          rc=0
-          python3 scripts/upload_build.py "$RUNNER_TEMP/export/Phobros.ipa" || rc=$?
+          rc=3
+          [ "$SLOW_PATH" = true ] || { rc=0; python3 scripts/upload_build.py "$RUNNER_TEMP/export/Phobros.ipa" || rc=$?; }
           [ "$rc" = 0 ] && exit 0
           [ "$rc" = 3 ] || exit "$rc"
           echo "Direct upload did not go through, uploading with Xcode instead"

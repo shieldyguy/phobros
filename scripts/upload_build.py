@@ -27,6 +27,7 @@ blob = open(ipa, "rb").read()
 say(f"{bundle_id} {version} ({build}), {len(blob) / 1e6:.1f} MB")
 
 upload = None
+q = lambda s: quote(s, safe="=&,-")
 def bail(msg):
     print(msg)
     if upload:  # leave nothing half-made behind for the fallback uploader to trip over
@@ -37,23 +38,27 @@ def bail(msg):
     sys.exit(3)
 
 try:
-    apps = [a for a in api("GET", f"/v1/apps?{quote('filter[bundleId]')}={quote(bundle_id)}&{quote('fields[apps]')}=bundleId")["data"]
+    apps = [a for a in api("GET", "/v1/apps?" + q(f"filter[bundleId]={bundle_id}&fields[apps]=bundleId"))["data"]
             if a["attributes"]["bundleId"] == bundle_id]
     if not apps:
         bail(f"No app with bundle id {bundle_id} in App Store Connect.")
+    app = apps[0]["id"]
     try:  # how the last few builds fared; never a reason to stop
-        recent = api("GET", f"/v1/apps/{apps[0]['id']}/buildUploads?sort=-uploadedDate&limit=4&{quote('fields[buildUploads]')}=cfBundleVersion,state,uploadedDate")["data"]
-        for i, u in enumerate(recent):
-            st = u["attributes"].get("state") or {}
-            print(f"  earlier build {u['attributes'].get('cfBundleVersion')}: {st.get('state')}")
-            for d in st.get("errors") or []:
-                print(f"{'::warning::' if i == 0 else '    '}Build {u['attributes'].get('cfBundleVersion')} was rejected by App Store Connect: {d.get('code')}: {d.get('description')}")
+        for b in api("GET", "/v1/builds?" + q(f"filter[app]={app}&sort=-uploadedDate&limit=3&fields[builds]=version,processingState"))["data"]:
+            print(f"  earlier build {b['attributes'].get('version')}: {b['attributes'].get('processingState')}")
+        attempts = api("GET", f"/v1/apps/{app}/buildUploads?" + q("limit=200&fields[buildUploads]=cfBundleVersion,state,createdDate"))["data"]
+        attempts.sort(key=lambda u: u["attributes"].get("createdDate") or "")
+        done = [u for u in attempts if (u["attributes"].get("state") or {}).get("state") != "AWAITING_UPLOAD"]
+        if done and done[-1]["attributes"]["state"].get("state") == "FAILED":
+            for d in done[-1]["attributes"]["state"].get("errors") or []:
+                print(f"::warning::Build {done[-1]['attributes'].get('cfBundleVersion')} was rejected by App Store Connect: {d.get('code')}: {d.get('description')}")
     except SystemExit as e:
+        attempts = []
         print(f"  (could not list earlier builds: {e.code})")
     upload = api("POST", "/v1/buildUploads", {"data": {
         "type": "buildUploads",
         "attributes": {"cfBundleShortVersionString": version, "cfBundleVersion": build, "platform": "IOS"},
-        "relationships": {"app": {"data": {"type": "apps", "id": apps[0]["id"]}}}}})["data"]
+        "relationships": {"app": {"data": {"type": "apps", "id": app}}}}})["data"]
     file = api("POST", "/v1/buildUploadFiles", {"data": {
         "type": "buildUploadFiles",
         "attributes": {"assetType": "ASSET", "fileName": ipa.rsplit("/", 1)[-1], "fileSize": len(blob), "uti": "com.apple.ipa"},
@@ -80,6 +85,15 @@ except SystemExit as e:
         raise
     bail(str(e.code))
 say("Committed; waiting for App Store Connect to accept it")
+
+# Xcode's export reserves an upload slot of its own for this build number and never uses it.
+for u in attempts:
+    a = u["attributes"]
+    if a.get("cfBundleVersion") == build and (a.get("state") or {}).get("state") == "AWAITING_UPLOAD":
+        try:
+            api("DELETE", f"/v1/buildUploads/{u['id']}", tries=1)
+        except SystemExit:
+            pass
 
 # From here the build is Apple's. PROCESSING means it was accepted and is on its way to TestFlight.
 last = None
