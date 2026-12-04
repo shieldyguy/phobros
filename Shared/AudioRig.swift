@@ -134,27 +134,6 @@ final class AudioRig {
         for t in takes { t.node.stop() }
     }
 
-    /// Apple's voice processing on the mic: echo cancellation against what this engine plays.
-    /// It is all-or-nothing (no strength control); its automatic gain is switched off so levels
-    /// stay put. Takes effect on the next start.
-    private(set) var echoCancel = false
-
-    @discardableResult
-    func setEchoCancel(_ on: Bool) -> Bool {
-        stopPlayers()
-        engine.stop()
-        engine.inputNode.removeTap(onBus: 0)
-        micLive = false
-        do {
-            try engine.inputNode.setVoiceProcessingEnabled(on)
-            if on { engine.inputNode.isVoiceProcessingAGCEnabled = false }
-            echoCancel = on
-            return true
-        } catch {
-            return false
-        }
-    }
-
     @discardableResult
     private func start() -> Bool {
         if engine.isRunning { return true }

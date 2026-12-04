@@ -32,8 +32,6 @@ final class EditorModel: ObservableObject {
     @Published private(set) var speakerWarning = false
     @Published var status = ""
     @Published private(set) var frontCamera = false
-    /// Experiment: Apple's echo cancellation, for recording without headphones.
-    @Published private(set) var bleedCut = false
     /// Trim, as in Photos: where the finished video starts and ends. Nothing is cut; playback
     /// and Save/Send honor it. `trimOut` nil means the end, wherever that is.
     @Published private(set) var trimIn: Double = 0
@@ -486,16 +484,6 @@ final class EditorModel: ObservableObject {
     }
 
     var cameraReady: Bool { captureReady }
-
-    func toggleBleedCut() {
-        guard phase == .idle else { return }
-        pauseTransport()
-        if rig.setEchoCancel(!bleedCut) {
-            bleedCut.toggle()
-        } else {
-            status = "bleed cut isn't available on this route"
-        }
-    }
 
     /// Any time, including while recording.
     func setCamera(front: Bool) {
@@ -1151,19 +1139,6 @@ struct EditorView: View {
                 .background(.black.opacity(0.4), in: Capsule())
                 .padding(10)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-            }
-            if (model.speakerWarning || model.bleedCut) && model.phase != .recording {
-                Button { model.toggleBleedCut() } label: {
-                    Text("bleed cut")
-                        .font(Theme.font(14, bold: true))
-                        .foregroundStyle(.white)
-                        .opacity(model.bleedCut ? 1 : 0.4)
-                        .padding(.horizontal, 12).padding(.vertical, 8)
-                        .background(.black.opacity(0.4), in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .padding(10)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
             if model.mics.count > 1 && model.phase != .recording {
                 Menu {
