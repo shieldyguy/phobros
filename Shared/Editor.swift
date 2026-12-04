@@ -30,6 +30,10 @@ final class EditorModel: ObservableObject {
     @Published private(set) var canUndo = false
     @Published private(set) var speakerWarning = false
     @Published var status = ""
+    struct Mic: Identifiable { let id: String; let name: String }
+    @Published private(set) var mics: [Mic] = []
+    @Published private(set) var activeMic: String?
+    private var micChoice: String?
 
     let player = AVPlayer()
     private(set) lazy var capture = TakeCapture()
@@ -82,6 +86,7 @@ final class EditorModel: ObservableObject {
     }
 
     func refreshRoute() {
+        if phase != .recording { applyMic() }
         speakerWarning = AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .builtInSpeaker }
     }
 
@@ -356,15 +361,34 @@ final class EditorModel: ObservableObject {
             // their full-quality playback mode. The phone's own mic records unless a USB input is there.
             try s.setCategory(.playAndRecord, mode: .default, options: [.allowBluetoothA2DP, .defaultToSpeaker])
             try s.setActive(true)
-            if let inputs = s.availableInputs, !inputs.contains(where: { $0.portType == .usbAudio }),
-               let mic = inputs.first(where: { $0.portType == .builtInMic }),
-               s.preferredInput?.uid != mic.uid {
-                try s.setPreferredInput(mic)
-            }
         } catch {
             status = "audio: \(error.localizedDescription)"
         }
+        applyMic()
         speakerWarning = s.currentRoute.outputs.contains { $0.portType == .builtInSpeaker }
+    }
+
+    /// The phone's own mic records unless you picked another input and it is still plugged in.
+    /// Headphones of any kind (Bluetooth, wired, USB-C) are for listening by default.
+    private func applyMic() {
+        let s = AVAudioSession.sharedInstance()
+        let inputs = s.availableInputs ?? []
+        mics = inputs.map { Mic(id: $0.uid, name: $0.portType == .builtInMic ? "Phone mic" : $0.portName) }
+        let chosen = inputs.first { $0.uid == micChoice }
+        if chosen == nil { micChoice = nil }
+        guard let want = chosen ?? inputs.first(where: { $0.portType == .builtInMic }) else { return }
+        activeMic = want.uid
+        if s.currentRoute.inputs.first?.uid != want.uid || s.preferredInput?.uid != want.uid {
+            try? s.setPreferredInput(want)
+        }
+    }
+
+    func chooseMic(_ id: String) {
+        guard phase != .recording else { return }
+        let isPhone = AVAudioSession.sharedInstance().availableInputs?
+            .first { $0.uid == id }?.portType == .builtInMic
+        micChoice = isPhone ? nil : id
+        applyMic()
     }
 
     func startCamera() async {
@@ -970,6 +994,23 @@ struct EditorView: View {
                 .padding(10)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
             }
+            if model.mics.count > 1 && model.phase != .recording {
+                Menu {
+                    ForEach(model.mics) { mic in
+                        Button { model.chooseMic(mic.id) } label: {
+                            if mic.id == model.activeMic { Label(mic.name, systemImage: "checkmark") } else { Text(mic.name) }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "mic")
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(.white)
+                        .padding(10)
+                        .background(.black.opacity(0.35), in: Circle())
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+            }
             if model.phase == .working {
                 ProgressView().tint(.white).frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -1090,13 +1131,12 @@ struct ExtensionHome: View {
             Text("Play along with it. Send it back.").foregroundStyle(Theme.muted)
             if model.canUndo {
                 Button { editing = true } label: {
-                    Label("Resume", systemImage: "waveform")
+                    Text("Resume")
                         .font(Theme.font(17, bold: true))
                         .foregroundStyle(Theme.now)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 14)
-                        .background(Theme.sand, in: RoundedRectangle(cornerRadius: 14))
-                        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Theme.now.opacity(0.5), lineWidth: 1))
+                        .background(Theme.dune, in: Capsule())
                 }
                 .buttonStyle(.plain)
             }
