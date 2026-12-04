@@ -14,6 +14,7 @@ final class AudioProbe: ObservableObject {
     let context: String
     private let engine = AVAudioEngine()
     private var player: AVAudioPlayer?
+    private var lastRoute = ""
 
     init(context: String) {
         self.context = context
@@ -46,8 +47,17 @@ final class AudioProbe: ObservableObject {
         }
     }
 
+    /// Logs the route only when it actually changed.
+    func reportIfChanged(reason: String) {
+        let route = AVAudioSession.sharedInstance().currentRoute.description
+        guard route != lastRoute else { return }
+        log("route changed (\(reason))")
+        report()
+    }
+
     func report() {
         let s = AVAudioSession.sharedInstance()
+        lastRoute = s.currentRoute.description
         log("— \(context) · route —")
         log(String(format: "rate %.0f Hz · io buffer %.1f ms", s.sampleRate, s.ioBufferDuration * 1000))
         log(String(format: "reported latency in %.1f ms · out %.1f ms", s.inputLatency * 1000, s.outputLatency * 1000))
@@ -259,14 +269,12 @@ struct ProbeView: View {
         .padding()
         .task {
             await probe.requestPermissions()
-            probe.configureSession()
-            probe.report()
         }
         .onReceive(NotificationCenter.default
             .publisher(for: AVAudioSession.routeChangeNotification)
-            .receive(on: DispatchQueue.main)) { _ in
-                probe.log("route changed")
-                probe.report()
+            .receive(on: DispatchQueue.main)) { note in
+                let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt ?? 0
+                probe.reportIfChanged(reason: "reason \(raw)")
             }
     }
 }

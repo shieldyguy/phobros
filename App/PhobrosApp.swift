@@ -9,6 +9,10 @@ struct PhobrosApp: App {
             ProbeView(probe: probe,
                       sendLog: nil,
                       sendTake: nil)
+                .task {
+                    probe.configureSession()
+                    probe.report()
+                }
         }
     }
 }

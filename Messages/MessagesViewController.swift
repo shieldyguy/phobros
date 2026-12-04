@@ -33,6 +33,9 @@ class MessagesViewController: MSMessagesAppViewController {
         super.didBecomeActive(with: conversation)
         probe.log("extension active")
         requestPresentationStyle(.expanded)
+        // Start audio only once Messages has finished activating us.
+        probe.configureSession()
+        probe.report()
     }
 
     /// Tests whether a multichannel CAF survives the trip through Messages untouched.
