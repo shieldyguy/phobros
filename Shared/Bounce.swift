@@ -35,7 +35,8 @@ struct Pass {
     let punch: CMTime
     /// The same for the take's audio file.
     let audioPunch: CMTime
-    var pictureMine: Bool
+    /// Swap markers (timeline seconds). Each one toggles whose picture is on screen.
+    var swaps: [Double]
     /// 0 = all theirs, 1 = all mine, 0.5 = both at full level.
     var blend: Double
 
@@ -52,6 +53,8 @@ enum Bounce {
         let audioMix: AVAudioMix
         let takeRange: CMTimeRange
         let duration: CMTime
+        /// Same composition, new picture cuts. Cheap enough to swap onto a playing item.
+        let picture: ([Double]) -> AVVideoComposition
     }
 
     static let fade = CMTime(value: 2, timescale: 1000) // 2 ms in and out on every take
@@ -123,48 +126,52 @@ enum Bounce {
         }
         let total = CMTimeMaximum(baseDur, CMTimeMaximum(takeRange.end, aEnd))
 
-        // Picture: one at a time. "Mine/theirs" decides the overlap; elsewhere it's whoever exists.
-        let pictureSrc = (p.pictureMine || bSrc == nil) ? tSrc : bSrc
+        // Picture: one at a time, decided by PictureLogic from the swap markers.
+        let pictureSrc = bSrc ?? tSrc
         var render = CGSize(width: 1080, height: 1920)
         if let pictureSrc { render = try await orientedSize(pictureSrc) }
         render = CGSize(width: (render.width / 2).rounded() * 2, height: (render.height / 2).rounded() * 2)
         let bT = bSrc == nil ? CGAffineTransform.identity : try await fit(bSrc!, into: render)
         let tT = tSrc == nil ? CGAffineTransform.identity : try await fit(tSrc!, into: render)
+        let baseEnd: Double? = bv == nil ? nil : baseDur.seconds
+        let tStart = takeRange.start.seconds, tEnd = takeRange.end.seconds
 
-        var instructions: [AVMutableVideoCompositionInstruction] = []
-        func segment(_ s: CMTime, _ e: CMTime, mineOnTop: Bool) {
-            guard e > s else { return }
-            let ins = AVMutableVideoCompositionInstruction()
-            ins.timeRange = CMTimeRange(start: s, end: e)
-            ins.backgroundColor = UIColor.black.cgColor
-            var layers: [AVMutableVideoCompositionLayerInstruction] = []
-            func add(_ track: AVMutableCompositionTrack?, _ t: CGAffineTransform, visible: Bool) {
-                guard let track else { return }
-                let l = AVMutableVideoCompositionLayerInstruction(assetTrack: track)
-                l.setTransform(t, at: s)
-                l.setOpacity(visible ? 1 : 0, at: s)
-                layers.append(l)
+        let picture: ([Double]) -> AVVideoComposition = { swaps in
+            let segs = PictureLogic.segments(baseEnd: baseEnd, takeStart: tStart, takeEnd: tEnd,
+                                             total: total.seconds, swaps: swaps)
+            // Exact, contiguous boundaries: first starts at zero, last ends at `total`.
+            var instructions: [AVMutableVideoCompositionInstruction] = []
+            var cursor = CMTime.zero
+            for (i, seg) in segs.enumerated() {
+                let end = i == segs.count - 1 ? total : CMTime(seconds: seg.end, preferredTimescale: 600)
+                guard end > cursor else { continue }
+                let ins = AVMutableVideoCompositionInstruction()
+                ins.timeRange = CMTimeRange(start: cursor, end: end)
+                ins.backgroundColor = UIColor.black.cgColor
+                var layers: [AVMutableVideoCompositionLayerInstruction] = []
+                func add(_ track: AVMutableCompositionTrack?, _ t: CGAffineTransform, visible: Bool) {
+                    guard let track else { return }
+                    let l = AVMutableVideoCompositionLayerInstruction(assetTrack: track)
+                    l.setTransform(t, at: cursor)
+                    l.setOpacity(visible ? 1 : 0, at: cursor)
+                    layers.append(l)
+                }
+                if seg.mine {
+                    add(tv, tT, visible: true); add(bv, bT, visible: false)
+                } else {
+                    add(bv, bT, visible: true); add(tv, tT, visible: false)
+                }
+                ins.layerInstructions = layers
+                instructions.append(ins)
+                cursor = end
             }
-            if mineOnTop {
-                add(tv, tT, visible: true); add(bv, bT, visible: false)
-            } else {
-                add(bv, bT, visible: true); add(tv, tT, visible: false)
-            }
-            ins.layerInstructions = layers
-            instructions.append(ins)
+            let vc = AVMutableVideoComposition()
+            vc.renderSize = render
+            vc.frameDuration = CMTime(value: 1, timescale: 30)
+            vc.instructions = instructions
+            return vc
         }
-        if bv == nil {
-            segment(.zero, total, mineOnTop: true)
-        } else {
-            let overlapEnd = CMTimeMinimum(baseDur, takeRange.end)
-            segment(.zero, at, mineOnTop: false)
-            segment(at, overlapEnd, mineOnTop: p.pictureMine)
-            segment(CMTimeMaximum(overlapEnd, at), total, mineOnTop: takeRange.end > baseDur)
-        }
-        let vc = AVMutableVideoComposition()
-        vc.renderSize = render
-        vc.frameDuration = CMTime(value: 1, timescale: 30)
-        vc.instructions = instructions
+        let vc = picture(p.swaps)
 
         // Audio: one blend control, both at unity in the middle; 2 ms fades on the take.
         let (theirs, mine) = Pass.gains(p.blend)
@@ -188,7 +195,8 @@ enum Bounce {
         let mix = AVMutableAudioMix()
         mix.inputParameters = params
 
-        return Built(composition: comp, videoComposition: vc, audioMix: mix, takeRange: takeRange, duration: total)
+        return Built(composition: comp, videoComposition: vc, audioMix: mix, takeRange: takeRange,
+                     duration: total, picture: picture)
     }
 
     static func export(_ b: Built, to url: URL) async throws {
@@ -308,5 +316,39 @@ enum StillVideo {
         ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
         ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
         return pb
+    }
+}
+
+/// Whose picture is on screen, as a plain rule anyone can reason about:
+/// start on theirs, each swap marker toggles, and where only one video exists, that one shows.
+enum PictureLogic {
+    struct Seg: Identifiable {
+        var start: Double
+        var end: Double
+        var mine: Bool
+        var id: Double { start }
+    }
+
+    static func segments(baseEnd: Double?, takeStart: Double, takeEnd: Double,
+                         total: Double, swaps: [Double]) -> [Seg] {
+        guard total > 0 else { return [] }
+        var cuts: Set<Double> = [0, total, takeStart, takeEnd]
+        if let baseEnd { cuts.insert(baseEnd) }
+        for s in swaps { cuts.insert(s) }
+        let pts = cuts.filter { $0 >= 0 && $0 <= total }.sorted()
+        var out: [Seg] = []
+        for (s, e) in zip(pts, pts.dropFirst()) where e > s {
+            let mid = (s + e) / 2
+            let hasBase = baseEnd.map { mid < $0 } ?? false
+            let hasTake = mid >= takeStart && mid < takeEnd
+            let flipped = swaps.filter { $0 <= mid }.count % 2 == 1
+            let mine = (hasBase && hasTake) ? flipped : hasTake
+            if let last = out.last, last.mine == mine {
+                out[out.count - 1].end = e
+            } else {
+                out.append(Seg(start: s, end: e, mine: mine))
+            }
+        }
+        return out
     }
 }

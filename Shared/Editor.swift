@@ -12,7 +12,9 @@ final class EditorModel: ObservableObject {
     enum Phase { case idle, recording, working }
 
     @Published private(set) var phase: Phase = .idle
-    @Published var pictureMine = false
+    /// Swap markers on the pending take, in timeline seconds. Each toggles the picture.
+    @Published private(set) var swaps: [Double] = []
+    @Published var selectedSwap: Int?
     @Published var blend: Double = 0.5
     @Published private(set) var duration: Double = 0
     @Published private(set) var baseDuration: Double = 0
@@ -43,6 +45,7 @@ final class EditorModel: ObservableObject {
     private var recordToken = 0
     private var arming = false
     private let rig = AudioRig()
+    private var built: Bounce.Built?
     private var baseAudio: [URL: Task<URL?, Never>] = [:]
 
     private var base: Base { history.last ?? .none }
@@ -62,6 +65,62 @@ final class EditorModel: ObservableObject {
     }
 
     var hasResult: Bool { hasPending || history.count > 1 }
+
+    /// The picture lane under the filmstrip: same rule the bounce uses.
+    var pictureSegments: [PictureLogic.Seg] {
+        let span: ClosedRange<Double>? = takeSpan ?? recordingFrom.map { $0...($0 + recordingElapsed) }
+        guard let span else { return [] }
+        let baseEnd: Double?
+        switch base {
+        case .none: baseEnd = nil
+        case .still: baseEnd = displayDuration
+        case .video: baseEnd = baseDuration
+        }
+        return PictureLogic.segments(baseEnd: baseEnd, takeStart: span.lowerBound, takeEnd: span.upperBound,
+                                     total: displayDuration, swaps: swaps)
+    }
+
+    /// Where a swap marker can live right now (only once there's a take to swap to).
+    var canSwap: Bool { hasBase && (hasPending || phase == .recording) }
+
+    // MARK: Swap markers
+
+    /// Tap the picture: drop a swap right here.
+    func addSwap() {
+        guard canSwap else { return }
+        let t = phase == .recording ? (recordingFrom ?? 0) + recordingElapsed : playhead
+        swaps.append(t)
+        swaps.sort()
+        selectedSwap = nil
+        applyPicture()
+    }
+
+    /// Live while dragging; markers may pass each other freely.
+    func moveSwap(_ i: Int, to t: Double) {
+        guard swaps.indices.contains(i) else { return }
+        swaps[i] = max(0, min(t, displayDuration))
+    }
+
+    func finishMoveSwap() {
+        let moved = selectedSwap.flatMap { swaps.indices.contains($0) ? swaps[$0] : nil }
+        swaps.sort()
+        selectedSwap = moved.flatMap { swaps.firstIndex(of: $0) }
+        applyPicture()
+    }
+
+    func deleteSwap(_ i: Int) {
+        guard swaps.indices.contains(i) else { return }
+        swaps.remove(at: i)
+        selectedSwap = nil
+        applyPicture()
+    }
+
+    /// New cuts onto the playing item, no pause, no rebuild.
+    private func applyPicture() {
+        pending?.swaps = swaps
+        guard let built, let item = player.currentItem else { return }
+        item.videoComposition = built.picture(swaps)
+    }
 
     init() {
         // The player only ever shows picture. AudioRig makes all the sound, and the player is
@@ -101,7 +160,8 @@ final class EditorModel: ObservableObject {
         history = []
         still = nil
         thumbnails = []
-        pictureMine = false
+        swaps = []
+        selectedSwap = nil
         blend = 0.5
         status = "loading…"
         phase = .working
@@ -128,6 +188,9 @@ final class EditorModel: ObservableObject {
         pauseTransport()
         takeSpan = nil
         hasPending = false
+        built = nil
+        swaps = []
+        selectedSwap = nil
         rig.setTake(nil, offset: 0)
         rig.setBase(await baseAudioURL())
         rig.setLevels(base: 1, take: 1)
@@ -352,7 +415,7 @@ final class EditorModel: ObservableObject {
         var audioPunch = punch
         if let mic { audioPunch = recordPunch + (mic.start - anchor) }
         pending = Pass(base: base, takeURL: r.url, takeAudioURL: mic?.url, punch: punch,
-                       audioPunch: audioPunch, pictureMine: pictureMine, blend: blend)
+                       audioPunch: audioPunch, swaps: swaps, blend: blend)
         recordingFrom = nil
         recordingElapsed = 0
         phase = .idle
@@ -363,7 +426,7 @@ final class EditorModel: ObservableObject {
     /// Re-renders the picture of the pending take (after a picture change). Blend never needs this.
     func rebuild(at t: Double? = nil) async {
         guard var p = pending else { return }
-        p.pictureMine = pictureMine
+        p.swaps = swaps
         p.blend = blend
         pending = p
         let when = t ?? playhead
@@ -371,6 +434,7 @@ final class EditorModel: ObservableObject {
         pauseTransport()
         do {
             let b = try await Bounce.build(p, audio: false)
+            built = b
             let sound = await baseAudioURL()
             let item = AVPlayerItem(asset: b.composition)
             item.videoComposition = b.videoComposition
@@ -573,52 +637,120 @@ struct ShareItem: Identifiable {
     let url: URL
 }
 
+/// Photos-style strip: the playhead sits in the middle and the strip slides under it.
+/// Drag to scrub, pinch to zoom. Swap markers ride on top; tap one for its ✕, drag it anywhere.
 struct Filmstrip: View {
     @ObservedObject var model: EditorModel
+    @State private var zoom: CGFloat = 1          // 1 = whole timeline fits the width
+    @State private var pinchStart: CGFloat?
+    @State private var scrubFrom: Double?
+    @State private var markerFrom: Double?
+
+    private let thumbTop: CGFloat = 28
+    private let thumbH: CGFloat = 40
 
     var body: some View {
         GeometryReader { geo in
             let w = geo.size.width
             let total = model.displayDuration
-            let laneW = w * model.baseFraction
+            let pps = w * zoom / CGFloat(total)
+            let head = model.recordingFrom.map { $0 + model.recordingElapsed } ?? model.playhead
+            let x0 = w / 2 - CGFloat(head) * pps
+            let baseW = CGFloat(total) * pps * CGFloat(model.baseFraction)
+
             ZStack(alignment: .topLeading) {
-                RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.06)).frame(height: 44)
                 HStack(spacing: 0) {
                     ForEach(model.thumbnails.indices, id: \.self) { i in
                         Image(uiImage: model.thumbnails[i])
                             .resizable().scaledToFill()
-                            .frame(width: laneW / CGFloat(max(model.thumbnails.count, 1)), height: 44)
+                            .frame(width: baseW / CGFloat(max(model.thumbnails.count, 1)), height: thumbH)
                             .clipped()
                     }
                 }
-                .frame(width: laneW, height: 44, alignment: .leading)
+                .frame(width: max(baseW, 0), height: thumbH, alignment: .leading)
+                .background(Color.white.opacity(0.06))
                 .clipShape(RoundedRectangle(cornerRadius: 6))
+                .offset(x: x0, y: thumbTop)
 
-                if let span = model.takeSpan {
-                    lane(x: w * span.lowerBound / total, width: w * (span.upperBound - span.lowerBound) / total)
+                // Picture lane: red = mine on screen, blue = theirs.
+                ForEach(model.pictureSegments) { seg in
+                    Rectangle()
+                        .fill(seg.mine ? Color.red : Color.blue)
+                        .frame(width: max(1, CGFloat(seg.end - seg.start) * pps), height: 6)
+                        .offset(x: x0 + CGFloat(seg.start) * pps, y: thumbTop + thumbH + 4)
                 }
-                if let from = model.recordingFrom {
-                    lane(x: w * from / total, width: w * model.recordingElapsed / total)
+
+                ForEach(model.swaps.indices, id: \.self) { i in
+                    marker(i, x: x0 + CGFloat(model.swaps[i]) * pps, pps: pps)
                 }
-                let head = model.recordingFrom.map { $0 + model.recordingElapsed } ?? model.playhead
-                Capsule().fill(.white).frame(width: 3, height: 66)
-                    .offset(x: min(max(0, w * head / total - 1.5), w - 3), y: -3)
+
+                Capsule().fill(.white)
+                    .frame(width: 3, height: thumbH + 18)
+                    .offset(x: w / 2 - 1.5, y: thumbTop - 4)
                     .shadow(radius: 2)
+                    .allowsHitTesting(false)
             }
+            .frame(width: w, height: geo.size.height, alignment: .topLeading)
+            .clipped()
             .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 0)
-                .onChanged { g in model.scrub(to: Double(max(0, min(g.location.x, w)) / w) * model.duration) }
-                .onEnded { _ in model.endScrub() })
-            .allowsHitTesting(model.phase == .idle && model.duration > 0)
+            .gesture(DragGesture(minimumDistance: 3)
+                .onChanged { g in
+                    guard model.phase == .idle, model.duration > 0 else { return }
+                    if scrubFrom == nil { scrubFrom = model.playhead }
+                    model.scrub(to: (scrubFrom ?? 0) - Double(g.translation.width / pps))
+                }
+                .onEnded { _ in
+                    scrubFrom = nil
+                    model.endScrub()
+                })
+            .simultaneousGesture(MagnificationGesture()
+                .onChanged { m in
+                    if pinchStart == nil { pinchStart = zoom }
+                    zoom = max(1, min(120, (pinchStart ?? 1) * m))
+                }
+                .onEnded { _ in pinchStart = nil })
+            .simultaneousGesture(TapGesture().onEnded { model.selectedSwap = nil })
         }
-        .frame(height: 64)
+        .frame(height: 84)
     }
 
-    private func lane(x: CGFloat, width: CGFloat) -> some View {
-        RoundedRectangle(cornerRadius: 3)
-            .fill(Color.red.opacity(0.85))
-            .frame(width: max(3, width), height: 12)
-            .offset(x: x, y: 50)
+    private func marker(_ i: Int, x: CGFloat, pps: CGFloat) -> some View {
+        let selected = model.selectedSwap == i
+        return VStack(spacing: 0) {
+            Button { model.deleteSwap(i) } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 20))
+                    .symbolRenderingMode(.palette)
+                    .foregroundStyle(.white, .red)
+            }
+            .buttonStyle(.plain)
+            .opacity(selected ? 1 : 0)
+            .disabled(!selected)
+            .frame(height: 22)
+            Rectangle()
+                .fill(selected ? Color.yellow : Color.white)
+                .frame(width: 2, height: thumbH + 12)
+                .overlay(alignment: .top) {
+                    Circle().fill(selected ? Color.yellow : Color.white).frame(width: 9, height: 9).offset(y: -3)
+                }
+        }
+        .frame(width: 32)
+        .contentShape(Rectangle())
+        .offset(x: x - 16, y: 0)
+        .onTapGesture { model.selectedSwap = selected ? nil : i }
+        .highPriorityGesture(DragGesture(minimumDistance: 2)
+            .onChanged { g in
+                guard model.phase == .idle, model.swaps.indices.contains(i) else { return }
+                if markerFrom == nil {
+                    markerFrom = model.swaps[i]
+                    model.selectedSwap = i
+                }
+                model.moveSwap(i, to: (markerFrom ?? 0) + Double(g.translation.width / pps))
+            }
+            .onEnded { _ in
+                markerFrom = nil
+                model.finishMoveSwap()
+            })
     }
 }
 
@@ -646,6 +778,7 @@ struct EditorView: View {
     var onSend: ((URL) -> Void)?
     var onClose: (() -> Void)?
     @State private var share: ShareItem?
+    @State private var flash = false
 
     var body: some View {
         VStack(spacing: 12) {
@@ -658,12 +791,6 @@ struct EditorView: View {
             preview
             Filmstrip(model: model)
             if model.hasPending && model.hasBase {
-                Picker("Picture", selection: $model.pictureMine) {
-                    Text("Theirs").tag(false)
-                    Text("Mine").tag(true)
-                }
-                .pickerStyle(.segmented)
-                .onChange(of: model.pictureMine) { _, _ in Task { await model.rebuild() } }
                 HStack {
                     Text("Theirs").font(.caption)
                     Slider(value: $model.blend, in: 0...1)
@@ -709,6 +836,19 @@ struct EditorView: View {
         }
         .clipShape(RoundedRectangle(cornerRadius: 14))
         .frame(maxHeight: .infinity)
+        .overlay {
+            RoundedRectangle(cornerRadius: 14).fill(.white).opacity(flash ? 0.35 : 0).allowsHitTesting(false)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            guard model.canSwap else { return }
+            model.addSwap()
+            flash = true
+            Task {
+                try? await Task.sleep(nanoseconds: 60_000_000)
+                withAnimation(.easeOut(duration: 0.25)) { flash = false }
+            }
+        }
     }
 
     private var transport: some View {
