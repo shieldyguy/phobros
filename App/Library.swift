@@ -7,6 +7,10 @@ struct LibraryView: View {
     @State private var assets: [PHAsset] = []
     @State private var denied = false
     @State private var editing = false
+    /// What the editor currently holds (asset id, or "fresh"). Going back never clears it.
+    @State private var current: String?
+    @State private var askDiscard = false
+    @State private var queued: (id: String, load: () async -> Base)?
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 3)
 
     var body: some View {
@@ -17,6 +21,11 @@ struct LibraryView: View {
                         Color.clear
                             .aspectRatio(1, contentMode: .fit)
                             .overlay { AssetThumb(asset: a) }
+                            .overlay(alignment: .topTrailing) {
+                                if a.localIdentifier == current && editor.canUndo {
+                                    Circle().fill(.red).frame(width: 9, height: 9).padding(6)
+                                }
+                            }
                             .clipped()
                             .contentShape(Rectangle())
                             .onTapGesture { open(a) }
@@ -26,15 +35,33 @@ struct LibraryView: View {
             .navigationTitle("Phobros")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        editing = true
-                        Task { await editor.open { .none } }
-                    } label: { Image(systemName: "camera") }
+                    Button { request("fresh") { .none } } label: { Image(systemName: "camera") }
                 }
             }
             .navigationDestination(isPresented: $editing) {
                 EditorView(model: editor)
                     .navigationBarTitleDisplayMode(.inline)
+            }
+            .safeAreaInset(edge: .bottom) {
+                if editor.canUndo && !editing {
+                    Button { editing = true } label: {
+                        Label("Back to your take", systemImage: "waveform").frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent).controlSize(.large)
+                    .padding(.horizontal).padding(.bottom, 6)
+                }
+            }
+            .confirmationDialog("Start something new?", isPresented: $askDiscard, titleVisibility: .visible) {
+                Button("Discard my take", role: .destructive) {
+                    if let q = queued { go(q.id, q.load) }
+                    queued = nil
+                }
+                Button("Keep working") {
+                    queued = nil
+                    editing = true
+                }
+            } message: {
+                Text("Your current overdub hasn't been saved. Anything you already saved or sent stays.")
             }
             .overlay {
                 if denied {
@@ -50,8 +77,25 @@ struct LibraryView: View {
     }
 
     private func open(_ a: PHAsset) {
+        request(a.localIdentifier) { await Loader.asset(a) }
+    }
+
+    /// Reopening what you're working on resumes it. Only starting something else can
+    /// clear a take, and that asks first.
+    private func request(_ id: String, _ load: @escaping () async -> Base) {
+        if id == current, id != "fresh" { editing = true; return }
+        if editor.canUndo {
+            queued = (id, load)
+            askDiscard = true
+            return
+        }
+        go(id, load)
+    }
+
+    private func go(_ id: String, _ load: @escaping () async -> Base) {
+        current = id
         editing = true
-        Task { await editor.open { await Loader.asset(a) } }
+        Task { await editor.open(load) }
     }
 
     private func loadLibrary() async {

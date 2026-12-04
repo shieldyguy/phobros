@@ -890,12 +890,15 @@ struct EditorView: View {
 }
 
 /// What the Messages drawer shows before you pick something to play on.
+/// Back never clears a take; starting something new asks first.
 struct ExtensionHome: View {
     @ObservedObject var model: EditorModel
     let onSend: (URL) -> Void
     @State private var editing = false
     @State private var hasClip = false
     @State private var pickerItem: PhotosPickerItem?
+    @State private var askDiscard = false
+    @State private var queued: (() async -> Base)?
 
     var body: some View {
         Group {
@@ -911,10 +914,35 @@ struct ExtensionHome: View {
         }
         .onChange(of: pickerItem) { _, item in
             guard let item else { return }
-            editing = true
-            Task { await model.open { await Loader.picked(item) } }
             pickerItem = nil
+            request { await Loader.picked(item) }
         }
+        .confirmationDialog("Start something new?", isPresented: $askDiscard, titleVisibility: .visible) {
+            Button("Discard my take", role: .destructive) {
+                if let q = queued { go(q) }
+                queued = nil
+            }
+            Button("Keep working") {
+                queued = nil
+                editing = true
+            }
+        } message: {
+            Text("Your current overdub hasn't been sent. Anything you already sent stays.")
+        }
+    }
+
+    private func request(_ load: @escaping () async -> Base) {
+        if model.canUndo {
+            queued = load
+            askDiscard = true
+        } else {
+            go(load)
+        }
+    }
+
+    private func go(_ load: @escaping () async -> Base) {
+        editing = true
+        Task { await model.open(load) }
     }
 
     private var home: some View {
@@ -922,11 +950,14 @@ struct ExtensionHome: View {
             Spacer()
             Text("Phobros").font(.largeTitle.bold())
             Text("Play along with it. Send it back.").foregroundStyle(.secondary)
+            if model.canUndo {
+                Button { editing = true } label: {
+                    Label("Back to your take", systemImage: "waveform").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent).controlSize(.large)
+            }
             if hasClip {
-                Button {
-                    editing = true
-                    Task { await model.open { await Loader.clipboard() } }
-                } label: {
+                Button { request { await Loader.clipboard() } } label: {
                     Label("Use copied video", systemImage: "doc.on.clipboard").frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent).controlSize(.large)
@@ -935,10 +966,7 @@ struct ExtensionHome: View {
                 Label("Pick from Photos", systemImage: "photo.on.rectangle").frame(maxWidth: .infinity)
             }
             .buttonStyle(.bordered).controlSize(.large)
-            Button {
-                editing = true
-                Task { await model.open { .none } }
-            } label: {
+            Button { request { .none } } label: {
                 Label("Start fresh", systemImage: "camera").frame(maxWidth: .infinity)
             }
             .buttonStyle(.bordered).controlSize(.large)
