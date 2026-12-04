@@ -1,6 +1,8 @@
 import AVFoundation
 import Combine
 import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
 
 /// Spike diagnostics shared by the app and the iMessage extension.
 /// Answers: what does iOS see on the USB board, can we record every channel
@@ -10,6 +12,7 @@ final class AudioProbe: ObservableObject {
     @Published private(set) var lines: [String] = []
     @Published private(set) var isBusy = false
     @Published private(set) var lastTakeURL: URL?
+    @Published private(set) var clipVideoURL: URL?
 
     let context: String
     private let engine = AVAudioEngine()
@@ -146,6 +149,37 @@ final class AudioProbe: ObservableObject {
         lastTakeURL = url
     }
 
+    /// What does Messages put on the clipboard when you long-press a video > Copy?
+    func checkClipboard() {
+        let pb = UIPasteboard.general
+        log("— clipboard —")
+        log("types: \(pb.types.isEmpty ? "(none)" : pb.types.joined(separator: ", "))")
+        let movie = UTType.movie.identifier
+        guard let provider = pb.itemProviders.first(where: { $0.hasItemConformingToTypeIdentifier(movie) }) else {
+            log("no video on clipboard")
+            return
+        }
+        log("provider types: \(provider.registeredTypeIdentifiers.joined(separator: ", "))")
+        provider.loadFileRepresentation(forTypeIdentifier: movie) { [weak self] url, error in
+            guard let url else {
+                let msg = "load error: \(error?.localizedDescription ?? "unknown")"
+                Task { @MainActor in self?.log(msg) }
+                return
+            }
+            // The provided file is deleted when this block returns, so copy it out.
+            let dest = FileManager.default.temporaryDirectory.appendingPathComponent("clip-" + url.lastPathComponent)
+            try? FileManager.default.removeItem(at: dest)
+            let copied = (try? FileManager.default.copyItem(at: url, to: dest)) != nil
+            let attrs = try? FileManager.default.attributesOfItem(atPath: dest.path)
+            let bytes = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+            let msg = copied ? "video: \(url.lastPathComponent) · \(bytes / 1024) KB" : "copy failed"
+            Task { @MainActor in
+                self?.log(msg)
+                if copied { self?.clipVideoURL = dest }
+            }
+        }
+    }
+
     func playLastTake() {
         guard let url = lastTakeURL else { return }
         do {
@@ -256,6 +290,7 @@ struct ProbeView: View {
                 if let sendTake, let url = probe.lastTakeURL {
                     Button("Send take") { sendTake(url) }
                 }
+                Button("Clipboard") { probe.checkClipboard() }
                 Button("Clear") { probe.clear() }
             }
             ScrollView {
