@@ -38,7 +38,7 @@ jobs:
               CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO ASSETCATALOG_EXEC="$RUNNER_TEMP/actool" 2>&1 | perl -pe 'BEGIN{$t=time} printf "[%3d] ", time-$t' > "$log"
             echo "RESULT $1 $(grep -E 'CompileAssetCatalogVariant' "$log" | head -1 | cut -c1-5) $(grep -E 'SwiftDriver ' "$log" | head -1 | cut -c1-5) $(grep 'ARCHIVE SUCCEEDED' "$log" | cut -c1-5)"
             awk '{t=substr($0,2,3)+0; if (NR>1 && t-pt>=4) {print "GAP " t-pt "s after line " NR-1 ":"; print "   " substr(prev,1,200); print "   " substr($0,1,200)} pt=t; prev=$0}' "$log"
-            (cd "$RUNNER_TEMP/$1.xcarchive/Products/Applications" && find . -type f | sort | xargs shasum -a 256) > "$RUNNER_TEMP/$1.sums"
+            (cd "$RUNNER_TEMP/$1.xcarchive/Products/Applications" && find . -type f -print0 | sort -z | xargs -0 shasum -a 256) > "$RUNNER_TEMP/$1.sums"
           }
           build one
           echo "--- actool command lines"; grep -E '/actool ' "$RUNNER_TEMP/one.log" | cut -c1-1800
