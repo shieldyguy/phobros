@@ -451,35 +451,37 @@ enum Bounce {
     }
 
     /// Build + export. `note` is empty unless a fallback had to do the work (then it says why).
-    static func flatten(_ p: Pass, baseSound: URL?, to url: URL) async throws -> (built: Built, note: String) {
+    /// `range` renders just that stretch of the timeline (the trim); nil is all of it.
+    static func flatten(_ p: Pass, baseSound: URL?, to url: URL,
+                        range: CMTimeRange? = nil) async throws -> (built: Built, note: String) {
         let b: Built
         do {
             b = try await build(p, baseSound: baseSound)
         } catch {
             throw Failure(trail: ["build " + Diag.chain(error)])
         }
-        let trail = try await export(b, to: url)
+        let trail = try await export(b, to: url, range: range)
         return (b, trail.isEmpty ? "" : "bounced by fallback (" + trail.joined(separator: " | ") + ")")
     }
 
     /// Tries the exporter, then the other encoder, then a plain reader/writer render.
     /// Returns the attempts that failed before one worked; throws them all if none did.
     @discardableResult
-    static func export(_ b: Built, to url: URL) async throws -> [String] {
+    static func export(_ b: Built, to url: URL, range: CMTimeRange? = nil) async throws -> [String] {
         var trail: [String] = []
         // The file comes out SDR either way; saying so up front keeps HDR bases (the iPhone
         // camera's default) on the ordinary 8-bit path from the first frame.
         let vc = sdr(b.videoComposition)
         for (name, preset) in [("h264", AVAssetExportPresetHighestQuality), ("hevc", AVAssetExportPresetHEVCHighestQuality)] {
             do {
-                try await session(b, vc, preset: preset, to: url)
+                try await session(b, vc, preset: preset, to: url, range: range)
                 return trail
             } catch {
                 trail.append(name + " " + Diag.chain(error))
             }
         }
         do {
-            try await render(b, vc, to: url)
+            try await render(b, vc, to: url, range: range)
             return trail
         } catch {
             trail.append("render " + Diag.chain(error))
@@ -496,7 +498,8 @@ enum Bounce {
         return m
     }
 
-    private static func session(_ b: Built, _ vc: AVVideoComposition, preset: String, to url: URL) async throws {
+    private static func session(_ b: Built, _ vc: AVVideoComposition, preset: String, to url: URL,
+                                range: CMTimeRange?) async throws {
         try? FileManager.default.removeItem(at: url)
         guard let ex = AVAssetExportSession(asset: b.composition, presetName: preset) else {
             throw PhobrosError.noExporter
@@ -506,6 +509,7 @@ enum Bounce {
         ex.audioMix = b.audioMix
         ex.outputURL = url
         ex.outputFileType = .mp4
+        if let range { ex.timeRange = range }
         // An export that stops making progress is cancelled, so nothing can sit on "bouncing…" forever.
         let stalled = Flag()
         let watchdog = Task {
@@ -534,9 +538,10 @@ enum Bounce {
 
     /// The same picture and mix, pulled frame by frame and encoded with settings spelled out
     /// (H.264 no larger than 1920 on the long side, AAC stereo). Slower, but nothing is left to a preset.
-    private static func render(_ b: Built, _ vc: AVVideoComposition, to url: URL) async throws {
+    private static func render(_ b: Built, _ vc: AVVideoComposition, to url: URL, range: CMTimeRange?) async throws {
         try? FileManager.default.removeItem(at: url)
         let reader = try AVAssetReader(asset: b.composition)
+        if let range { reader.timeRange = range }
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
         writer.shouldOptimizeForNetworkUse = true
         var pairs: [(AVAssetReaderOutput, AVAssetWriterInput)] = []
@@ -600,7 +605,7 @@ enum Bounce {
             reader.cancelReading()
             throw writer.error ?? PhobrosError.exportFailed
         }
-        writer.startSession(atSourceTime: .zero)
+        writer.startSession(atSourceTime: range?.start ?? .zero)
 
         // Both inputs are fed at once; the writer interleaves and holds one back for the other.
         await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
@@ -630,7 +635,7 @@ enum Bounce {
             throw why ?? PhobrosError.exportFailed
         }
         if writer.status == .failed { throw writer.error ?? PhobrosError.exportFailed }
-        writer.endSession(atSourceTime: b.duration)
+        writer.endSession(atSourceTime: range?.end ?? b.duration)
         await writer.finishWriting()
         guard writer.status == .completed else { throw writer.error ?? PhobrosError.exportFailed }
     }

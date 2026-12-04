@@ -31,6 +31,10 @@ final class EditorModel: ObservableObject {
     @Published private(set) var canUndo = false
     @Published private(set) var speakerWarning = false
     @Published var status = ""
+    /// Trim, as in Photos: where the finished video starts and ends. Nothing is cut; playback
+    /// and Save/Send honor it. `trimOut` nil means the end, wherever that is.
+    @Published private(set) var trimIn: Double = 0
+    @Published private(set) var trimOut: Double?
     struct Mic: Identifiable { let id: String; let name: String }
     @Published private(set) var mics: [Mic] = []
     @Published private(set) var activeMic: String?
@@ -87,7 +91,25 @@ final class EditorModel: ObservableObject {
         }
     }
 
-    var hasResult: Bool { live != nil || !sunk.isEmpty }
+    var hasResult: Bool { live != nil || !sunk.isEmpty || (isTrimmed && duration > 0) }
+
+    var trimEnd: Double { min(trimOut ?? duration, duration) }
+    var isTrimmed: Bool { trimIn > 0.01 || trimEnd < duration - 0.01 }
+
+    func setTrimIn(_ t: Double) {
+        trimIn = max(0, min(t, trimEnd - 0.1))
+    }
+
+    func setTrimOut(_ t: Double) {
+        let v = max(trimIn + 0.1, min(t, duration))
+        trimOut = v >= duration - 0.01 ? nil : v
+    }
+
+    /// After dragging a handle, park on it so you see the frame you chose.
+    func showTrimEdge(start: Bool) {
+        guard phase == .idle else { return }
+        Task { await seek(start ? trimIn : trimEnd) }
+    }
 
     /// Every clip of the pass, plus the one being recorded right now.
     var liveSpans: [ClosedRange<Double>] {
@@ -181,6 +203,11 @@ final class EditorModel: ObservableObject {
                 guard let self, !self.scrubbing else { return }
                 self.playhead = max(0, t.seconds)
                 self.isPlaying = self.player.rate != 0
+                // Playback stops at the trim's end (recording runs on past it).
+                if self.player.rate != 0, self.phase == .idle, self.trimOut != nil, self.playhead >= self.trimEnd {
+                    self.pauseTransport()
+                    Task { await self.settle() }
+                }
             }
         }
         rig.onReset = { [weak self] in
@@ -209,6 +236,8 @@ final class EditorModel: ObservableObject {
         live = nil
         sunk = []
         sunkSpans = []
+        trimIn = 0
+        trimOut = nil
         origin = .none
         built = nil
         thumbCover = 0
@@ -345,7 +374,8 @@ final class EditorModel: ObservableObject {
     private func playFromHead() {
         var end = duration
         if let d = player.currentItem?.duration, d.isNumeric { end = min(end, d.seconds) }
-        if end > 0, playhead >= end - 0.05 { playhead = 0 }
+        end = min(end, trimEnd)
+        if end > 0, playhead >= end - 0.05 || playhead < trimIn { playhead = trimIn }
         startPlayback(from: playhead)
     }
 
@@ -672,7 +702,12 @@ final class EditorModel: ObservableObject {
         do {
             let sound = await baseAudioURL()
             let out = Scratch.file("out-\(UUID().uuidString.prefix(8)).mp4")
-            let done = try await Bounce.flatten(p, baseSound: sound, to: out)
+            var range: CMTimeRange?
+            if isTrimmed {
+                range = CMTimeRange(start: CMTime(seconds: trimIn, preferredTimescale: 600),
+                                    end: CMTime(seconds: trimEnd, preferredTimescale: 600))
+            }
+            let done = try await Bounce.flatten(p, baseSound: sound, to: out, range: range)
             bounceNote = done.note
             status = done.note
             return out
@@ -822,6 +857,7 @@ struct Filmstrip: View {
     @State private var pinchStart: CGFloat?
     @State private var scrubFrom: Double?
     @State private var markerFrom: Double?
+    @State private var trimFrom: Double?
 
     private let thumbTop: CGFloat = 28
     private let thumbH: CGFloat = 40
@@ -872,6 +908,22 @@ struct Filmstrip: View {
                     marker(i, x: x0 + CGFloat(model.swaps[i]) * pps, pps: pps)
                 }
 
+                if model.duration > 0 && model.phase != .recording {
+                    let inX = x0 + CGFloat(model.trimIn) * pps
+                    let outX = x0 + CGFloat(model.trimEnd) * pps
+                    // What's trimmed away is dimmed, not gone.
+                    Rectangle().fill(Theme.sand.opacity(0.7))
+                        .frame(width: max(0, inX - x0), height: thumbH)
+                        .offset(x: x0, y: thumbTop)
+                        .allowsHitTesting(false)
+                    Rectangle().fill(Theme.sand.opacity(0.7))
+                        .frame(width: max(0, x0 + CGFloat(total) * pps - outX), height: thumbH)
+                        .offset(x: outX, y: thumbTop)
+                        .allowsHitTesting(false)
+                    trimHandle(start: true, x: inX, pps: pps)
+                    trimHandle(start: false, x: outX, pps: pps)
+                }
+
                 Capsule().fill(Theme.ink)
                     .frame(width: 3, height: thumbH + 18)
                     .offset(x: w / 2 - 1.5, y: thumbTop - 4)
@@ -894,12 +946,12 @@ struct Filmstrip: View {
             .simultaneousGesture(MagnificationGesture()
                 .onChanged { m in
                     if pinchStart == nil { pinchStart = zoom }
-                    zoom = max(1, min(120, (pinchStart ?? 1) * m))
+                    zoom = max(0.45, min(120, (pinchStart ?? 1) * m))
                 }
                 .onEnded { _ in pinchStart = nil })
             .simultaneousGesture(TapGesture().onEnded { model.selectedSwap = nil })
             .overlay(alignment: .topTrailing) {
-                Text(Self.clock(head) + (model.phase == .recording ? "" : " / " + Self.clock(model.duration)))
+                Text(Self.clock(head) + (model.phase == .recording ? "" : " / " + Self.clock(model.isTrimmed ? model.trimEnd - model.trimIn : model.duration)))
                     .font(Theme.font(12))
                     .monospacedDigit()
                     .foregroundStyle(model.phase == .recording ? Theme.now : Theme.muted)
@@ -907,6 +959,28 @@ struct Filmstrip: View {
             }
         }
         .frame(height: 90)
+    }
+
+    /// Photos-style trim handle: a bracket on the end of the strip, dragged inward.
+    private func trimHandle(start: Bool, x: CGFloat, pps: CGFloat) -> some View {
+        let active = start ? model.trimIn > 0.01 : model.trimOut != nil
+        return RoundedRectangle(cornerRadius: 3)
+            .fill(active ? Theme.mark : Theme.muted)
+            .frame(width: 7, height: thumbH + 6)
+            .frame(width: 30, height: thumbH + 6, alignment: start ? .trailing : .leading)
+            .contentShape(Rectangle())
+            .offset(x: start ? x - 30 : x, y: thumbTop - 3)
+            .highPriorityGesture(DragGesture(minimumDistance: 1)
+                .onChanged { g in
+                    guard model.phase == .idle else { return }
+                    if trimFrom == nil { trimFrom = start ? model.trimIn : model.trimEnd }
+                    let t = (trimFrom ?? 0) + Double(g.translation.width / pps)
+                    if start { model.setTrimIn(t) } else { model.setTrimOut(t) }
+                }
+                .onEnded { _ in
+                    trimFrom = nil
+                    model.showTrimEdge(start: start)
+                })
     }
 
     private static func clock(_ t: Double) -> String {
