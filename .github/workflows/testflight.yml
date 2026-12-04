@@ -12,37 +12,39 @@ concurrency:
 jobs:
   build:
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     env:
       ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
       ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
       ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
       BUILD_NUMBER: ${{ github.run_number }}
+      XCODEGEN_VERSION: 2.49.0
+      XCODEGEN_SHA256: ae5598b33a19ad1e23e775d6648f97375c3529c970905f489358a21055b65e53
     steps:
       - uses: actions/checkout@v4
 
-      - name: Pick newest release Xcode
+      - name: Set up Xcode and generate project
+        id: setup
         run: |
+          # Newest release Xcode, chosen by environment instead of a sudo xcode-select.
           XC=$(ls -d /Applications/Xcode_*.app | grep -vi beta | sort -V | tail -1)
-          sudo xcode-select -s "$XC"
-          xcodebuild -version
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          echo "Using $XC"
 
-      - name: Generate project
-        run: |
-          brew install xcodegen
-          xcodegen generate
+          # Prebuilt xcodegen straight from its release page (about a second); Homebrew as the fallback.
+          if curl -fsSL --retry 2 -o "$RUNNER_TEMP/xcodegen.zip" \
+               "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip" \
+             && echo "$XCODEGEN_SHA256  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 -c - >/dev/null \
+             && unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"; then
+            XCODEGEN="$RUNNER_TEMP/xcodegen/bin/xcodegen"
+          else
+            echo "Prebuilt xcodegen unavailable, using Homebrew"
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+            XCODEGEN=xcodegen
+          fi
+          "$XCODEGEN" generate
 
-      - name: Compile check (unsigned)
-        run: |
-          set -o pipefail
-          xcodebuild -project Phobros.xcodeproj -scheme Phobros \
-            -configuration Release -destination 'generic/platform=iOS' \
-            CODE_SIGNING_ALLOWED=NO build | tail -n 200
-
-      - name: Check signing secrets
-        id: keys
-        run: |
           if [ -n "$ASC_KEY_ID" ] && [ -n "$ASC_ISSUER_ID" ] && [ -n "$ASC_KEY_P8" ] && [ -n "$APPLE_TEAM_ID" ]; then
             echo "ready=true" >> "$GITHUB_OUTPUT"
           else
@@ -50,68 +52,114 @@ jobs:
             echo "ready=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Revoke last run's throwaway signing cert
-        if: steps.keys.outputs.ready == 'true'
+      # Only when there is nothing to sign with. With secrets, the archive below is the compile check.
+      - name: Compile check (unsigned)
+        if: steps.setup.outputs.ready != 'true'
         run: |
-          # Each fresh runner makes a new "Created via API" development cert; Apple caps how many
-          # can exist, so clear the previous ones before this run makes its own.
-          python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install -q pyjwt cryptography
-          "$RUNNER_TEMP/venv/bin/python" scripts/ci_certs.py --delete
+          set -o pipefail
+          xcodebuild -project Phobros.xcodeproj -scheme Phobros \
+            -configuration Release -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO build | tail -n 200
 
-      - name: Archive (signed)
-        if: steps.keys.outputs.ready == 'true'
+      - name: Revoke leftover throwaway signing certs
+        if: steps.setup.outputs.ready == 'true'
+        run: |
+          # A signed archive on a fresh runner makes a new "Created via API" development cert and
+          # Apple caps how many can exist, so clear any left from earlier runs.
+          python3 scripts/ci_certs.py --delete
+
+      - name: Archive and export
+        if: steps.setup.outputs.ready == 'true'
         run: |
           set -o pipefail
           KEY="$RUNNER_TEMP/AuthKey_$ASC_KEY_ID.p8"
           printf '%s\n' "$ASC_KEY_P8" > "$KEY"
+          AUTH=(-allowProvisioningUpdates -authenticationKeyPath "$KEY"
+                -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
+          ARCHIVE="$RUNNER_TEMP/Phobros.xcarchive"
           # Xcode 26 reads profiles from UserData but sometimes writes them to
           # MobileDevice; point both at one folder.
           mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles" "$HOME/Library/Developer/Xcode/UserData"
           [ -e "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles" ] || \
             ln -s "$HOME/Library/MobileDevice/Provisioning Profiles" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
-          archive() {
-          xcodebuild -project Phobros.xcodeproj -scheme Phobros \
-            -configuration Release -destination 'generic/platform=iOS' \
-            -archivePath "$RUNNER_TEMP/Phobros.xcarchive" archive \
-            -allowProvisioningUpdates \
-            -authenticationKeyPath "$KEY" \
-            -authenticationKeyID "$ASC_KEY_ID" \
-            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
-            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
-            CODE_SIGN_STYLE=Automatic \
-            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" | tail -n 200
-          }
-          # First signed run creates profiles in the portal; a second pass picks up any it raced past.
-          archive || { echo "Archive failed, retrying once"; rm -rf "$RUNNER_TEMP/Phobros.xcarchive"; archive; }
 
-      - name: Export and upload to TestFlight
-        if: steps.keys.outputs.ready == 'true'
+          # Run a command with elapsed seconds on every line; show the short version, or the tail if it fails.
+          logged() {
+            local log="$RUNNER_TEMP/$1.log"; shift
+            if "$@" 2>&1 | perl -pe 'BEGIN{$t=time} printf "[%3d] ", time-$t' > "$log"; then
+              grep -E '^\[ *[0-9]+\] (SwiftDriver |SwiftCompile|Ld |CodeSign|GenerateDSYM|CompileAssetCatalogVariant|[^ ].*(warning|error):|\*\* |    Signing Identity|    Provisioning Profile)' "$log" | cut -c1-180 || true
+              sed -n '/Build Timing Summary/,$p' "$log" | cut -c1-180
+              tail -n 1 "$log"
+            else
+              tail -n 200 "$log"; return 1
+            fi
+          }
+          archive() {
+            rm -rf "$ARCHIVE"
+            logged "archive-$1" xcodebuild -project Phobros.xcodeproj -scheme Phobros \
+              -configuration Release -destination 'generic/platform=iOS' \
+              -archivePath "$ARCHIVE" archive -showBuildTimingSummary \
+              DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+              CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+              COMPILER_INDEX_STORE_ENABLE=NO "${@:2}"
+          }
+          archive_signed() {
+            # First signed run creates profiles in the portal; a second pass picks up any it raced past.
+            archive signed CODE_SIGN_STYLE=Automatic "${AUTH[@]}" || { echo "Archive failed, retrying once"; archive signed CODE_SIGN_STYLE=Automatic "${AUTH[@]}"; }
+          }
+          export_ipa() {
+            rm -rf "$RUNNER_TEMP/export"
+            /usr/libexec/PlistBuddy -c 'Add :method string app-store-connect' -c 'Add :destination string export' \
+              -c 'Add :signingStyle string automatic' -c "Add :teamID string $APPLE_TEAM_ID" \
+              -c 'Add :manageAppVersionAndBuildNumber bool false' -c 'Add :uploadSymbols bool true' \
+              "$RUNNER_TEMP/ExportOptions.plist" >/dev/null
+            logged export xcodebuild -exportArchive -archivePath "$ARCHIVE" \
+              -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" -exportPath "$RUNNER_TEMP/export" "${AUTH[@]}" || return 1
+            # The store build must carry its app identifier in the signature of the app and the extension.
+            rm -rf "$RUNNER_TEMP/ipa" && unzip -q "$RUNNER_TEMP/export/Phobros.ipa" -d "$RUNNER_TEMP/ipa" || return 1
+            local b
+            for b in "$RUNNER_TEMP"/ipa/Payload/*.app "$RUNNER_TEMP"/ipa/Payload/*.app/PlugIns/*.appex; do
+              codesign -d --entitlements - --xml "$b" 2>/dev/null | grep -q application-identifier \
+                || { echo "No application-identifier entitlement in $(basename "$b")"; return 1; }
+            done
+            echo "Exported and checked $(basename "$RUNNER_TEMP"/export/*.ipa)"
+          }
+          rm -f "$RUNNER_TEMP/ExportOptions.plist"
+
+          # Fast path: compile without signing and let the export sign once for the store. That skips
+          # making a development cert and profiles on every run. An archive signed that way carries no
+          # entitlements, so anything that declares some takes the signed path.
+          if [ -z "$(find . -name '*.entitlements' -not -path './.git/*' | head -1)" ] && ! grep -q ENTITLEMENTS project.yml; then
+            SECONDS=0
+            if archive unsigned CODE_SIGNING_ALLOWED=NO && export_ipa; then
+              echo "Unsigned archive + export took ${SECONDS}s"
+              exit 0
+            fi
+            echo "Unsigned archive path failed after ${SECONDS}s, falling back to a signed archive"
+            rm -f "$RUNNER_TEMP/ExportOptions.plist"
+          fi
+          archive_signed
+          export_ipa
+
+      - name: Upload to TestFlight
+        if: steps.setup.outputs.ready == 'true'
         run: |
           set -o pipefail
+          rc=0
+          python3 scripts/upload_build.py "$RUNNER_TEMP/export/Phobros.ipa" || rc=$?
+          [ "$rc" = 0 ] && exit 0
+          [ "$rc" = 3 ] || exit "$rc"
+          echo "Direct upload did not go through, uploading with Xcode instead"
           KEY="$RUNNER_TEMP/AuthKey_$ASC_KEY_ID.p8"
-          cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>method</key><string>app-store-connect</string>
-            <key>destination</key><string>upload</string>
-            <key>signingStyle</key><string>automatic</string>
-            <key>teamID</key><string>$APPLE_TEAM_ID</string>
-            <key>manageAppVersionAndBuildNumber</key><false/>
-            <key>uploadSymbols</key><true/>
-          </dict>
-          </plist>
-          EOF
+          /usr/libexec/PlistBuddy -c 'Set :destination upload' "$RUNNER_TEMP/ExportOptions.plist"
           xcodebuild -exportArchive \
             -archivePath "$RUNNER_TEMP/Phobros.xcarchive" \
             -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
-            -exportPath "$RUNNER_TEMP/export" \
+            -exportPath "$RUNNER_TEMP/export-upload" \
             -allowProvisioningUpdates \
             -authenticationKeyPath "$KEY" \
             -authenticationKeyID "$ASC_KEY_ID" \
-            -authenticationKeyIssuerID "$ASC_ISSUER_ID" | tail -n 200
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" 2>&1 | tail -n 200
 
       - name: Clean up key
         if: always()
