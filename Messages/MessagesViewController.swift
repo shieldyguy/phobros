@@ -31,7 +31,7 @@ class MessagesViewController: MSMessagesAppViewController {
 
     override func didResignActive(with conversation: MSConversation) {
         super.didResignActive(with: conversation)
-        model.capture.stopRunning()
+        model.stopCapture()
     }
 
     private func send(_ url: URL) {

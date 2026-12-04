@@ -254,7 +254,8 @@ final class OverdubModel: ObservableObject {
     @Published var nudgeMs: Double = 0
     @Published var exportedURL: URL?
 
-    let capture = TakeCapture()
+    /// Created on first use, so nothing touches the camera while the drawer is compact.
+    private(set) lazy var capture = TakeCapture()
     let player = AVPlayer()
     let reviewPlayer = AVPlayer()
 
@@ -268,6 +269,10 @@ final class OverdubModel: ObservableObject {
     private var loopObserver: NSObjectProtocol?
 
     private static let movieTypes = [UTType.movie, .mpeg4Movie, .quickTimeMovie, .video].map(\.identifier)
+
+    func stopCapture() {
+        if captureReady { capture.stopRunning() }
+    }
 
     func refreshClipboard() {
         clipboardHasVideo = UIPasteboard.general.contains(pasteboardTypes: Self.movieTypes)
