@@ -1,0 +1,24 @@
+name: Invite tester
+
+on:
+  workflow_dispatch:
+    inputs:
+      email: { required: true, type: string }
+      first: { required: true, type: string }
+      last: { required: true, type: string }
+
+jobs:
+  invite:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          echo "::add-mask::$TESTER_EMAIL"
+          python3 scripts/invite_tester.py
+        env:
+          TESTER_EMAIL: ${{ inputs.email }}
+          TESTER_FIRST: ${{ inputs.first }}
+          TESTER_LAST: ${{ inputs.last }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
