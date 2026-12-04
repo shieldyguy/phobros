@@ -15,6 +15,8 @@ final class AudioRig {
     private var takeURL: URL?
     private var takeOffset: Double = 0
     private var recorder: MicRecorder?
+    private let sink = MicSink()
+    private var micLive = false
     private var captureInLatency: Double = 0
     private var observer: NSObjectProtocol?
 
@@ -74,12 +76,12 @@ final class AudioRig {
 
     /// Starts playback so timeline second `t` leaves the engine at `host`
     /// (and is heard `outputLatency` after that).
-    func play(from t: Double, atHost host: UInt64, baseOnly: Bool = false) {
+    func play(from t: Double, atHost host: UInt64) {
         stopPlayers()
         guard start() else { return }
         let when = AVAudioTime(hostTime: host)
         if let f = baseFile { schedule(baseNode, f, fileTime: t, host: host, start: when) }
-        if !baseOnly, let f = takeFile { schedule(takeNode, f, fileTime: t - takeOffset, host: host, start: when) }
+        if let f = takeFile { schedule(takeNode, f, fileTime: t - takeOffset, host: host, start: when) }
     }
 
     private func schedule(_ node: AVAudioPlayerNode, _ f: AVAudioFile, fileTime: Double, host: UInt64, start: AVAudioTime) {
@@ -106,6 +108,16 @@ final class AudioRig {
     @discardableResult
     private func start() -> Bool {
         if engine.isRunning { return true }
+        // The mic is part of the graph from the first start: one tap that stays for good and
+        // feeds whichever take is recording. Punching in and out never touches the engine.
+        let input = engine.inputNode
+        input.removeTap(onBus: 0)
+        micLive = false
+        let inFmt = input.outputFormat(forBus: 0)
+        if AVAudioSession.sharedInstance().category == .playAndRecord, inFmt.sampleRate > 0, inFmt.channelCount > 0 {
+            sink.install(on: input)
+            micLive = true
+        }
         // After a route change the mixer may still be wired for the old hardware format.
         let hw = engine.outputNode.outputFormat(forBus: 0)
         if hw.sampleRate > 0, hw.channelCount > 0 {
@@ -122,25 +134,24 @@ final class AudioRig {
 
     // MARK: Mic
 
-    /// Starts writing the mic to `url`. The engine is restarted so the tap sees the current route.
+    /// True when a take can start without touching what is playing.
+    var micReady: Bool { engine.isRunning && micLive }
+
+    /// Starts writing the mic to `url`. Nothing that is playing is disturbed.
     @discardableResult
     func beginCapture(to url: URL) -> Bool {
-        stopPlayers()
-        engine.stop()
-        let input = engine.inputNode
-        input.removeTap(onBus: 0)
-        recorder = nil
-        let fmt = input.outputFormat(forBus: 0)
-        guard fmt.sampleRate > 0, fmt.channelCount > 0 else {
+        if !engine.isRunning || !micLive {
+            // Only when the mic wasn't available at the last start (first launch, before permission).
+            stopPlayers()
+            engine.stop()
             start()
-            return false
         }
+        guard engine.isRunning, micLive else { return false }
         let rec = MicRecorder(url: url)
-        rec.install(on: input)
-        recorder = rec
-        let ok = start()
         captureInLatency = AVAudioSession.sharedInstance().inputLatency
-        return ok
+        recorder = rec
+        sink.set(rec)
+        return true
     }
 
     /// `start` is the host-clock time the first sample in the file hit the microphone.
@@ -148,12 +159,38 @@ final class AudioRig {
 
     func endCapture() -> MicTake? {
         guard let rec = recorder else { return nil }
-        engine.inputNode.removeTap(onBus: 0)
+        sink.set(nil)
         recorder = nil
         guard let host = rec.finish() else { return nil }
         let start = CMClockMakeHostTimeFromSystemUnits(host)
             - CMTime(seconds: captureInLatency, preferredTimescale: 1_000_000_000)
         return MicTake(url: rec.url, start: start)
+    }
+}
+
+// MARK: - MicSink
+
+/// The permanent input tap. Hands every mic buffer to the take being recorded, if there is one.
+final class MicSink: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorder: MicRecorder?
+
+    func set(_ r: MicRecorder?) {
+        lock.lock(); defer { lock.unlock() }
+        recorder = r
+    }
+
+    func install(on node: AVAudioInputNode) {
+        node.installTap(onBus: 0, bufferSize: 1024, format: nil) { [self] buf, when in
+            feed(buf, when)
+        }
+    }
+
+    private func feed(_ buf: AVAudioPCMBuffer, _ when: AVAudioTime) {
+        lock.lock()
+        let r = recorder
+        lock.unlock()
+        r?.append(buf, when)
     }
 }
 
@@ -174,13 +211,7 @@ final class MicRecorder: @unchecked Sendable {
         try? FileManager.default.removeItem(at: url)
     }
 
-    func install(on node: AVAudioInputNode) {
-        node.installTap(onBus: 0, bufferSize: 2048, format: nil) { [self] buf, when in
-            append(buf, when)
-        }
-    }
-
-    private func append(_ buf: AVAudioPCMBuffer, _ when: AVAudioTime) {
+    func append(_ buf: AVAudioPCMBuffer, _ when: AVAudioTime) {
         lock.lock(); defer { lock.unlock() }
         guard !closed, buf.frameLength > 0, let copy = Self.copy(buf) else { return }
         if file == nil {

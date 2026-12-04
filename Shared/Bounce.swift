@@ -53,6 +53,7 @@ enum Bounce {
         let audioMix: AVAudioMix
         let takeRange: CMTimeRange
         let duration: CMTime
+        let baseDuration: CMTime
         /// Same composition, new picture cuts. Cheap enough to swap onto a playing item.
         let picture: ([Double]) -> AVVideoComposition
     }
@@ -196,7 +197,7 @@ enum Bounce {
         mix.inputParameters = params
 
         return Built(composition: comp, videoComposition: vc, audioMix: mix, takeRange: takeRange,
-                     duration: total, picture: picture)
+                     duration: total, baseDuration: baseDur, picture: picture)
     }
 
     static func export(_ b: Built, to url: URL) async throws {

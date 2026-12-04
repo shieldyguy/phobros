@@ -42,6 +42,13 @@ final class EditorModel: ObservableObject {
     private var recordPunch = CMTime.zero
     /// Host-clock time at which `recordPunch` on the base reaches your ears.
     private var heardStart: CMTime?
+    /// The running transport: timeline second `t` is heard at host time `heard`. Record and stop
+    /// never touch it; a take is placed by reading it.
+    private var anchor: (t: Double, heard: CMTime)?
+    /// The player and rig still hold what was rolling when the last take ended. That is exactly
+    /// right until you go back, so the swap to the new pass waits for the transport to stop.
+    private var stale = false
+    private var settleTask: Task<Void, Never>?
     private var recordToken = 0
     private var arming = false
     private let rig = AudioRig()
@@ -81,7 +88,7 @@ final class EditorModel: ObservableObject {
     }
 
     /// Where a swap marker can live right now (only once there's a take to swap to).
-    var canSwap: Bool { hasBase && (hasPending || phase == .recording) }
+    var canSwap: Bool { hasBase && ((hasPending && phase == .idle) || phase == .recording) }
 
     // MARK: Swap markers
 
@@ -117,8 +124,10 @@ final class EditorModel: ObservableObject {
 
     /// New cuts onto the playing item, no pause, no rebuild.
     private func applyPicture() {
+        // While recording, the markers belong to the take being made, not the pass you're hearing.
+        guard phase != .recording else { return }
         pending?.swaps = swaps
-        guard let built, let item = player.currentItem else { return }
+        guard !stale, let built, let item = player.currentItem else { return }
         item.videoComposition = built.picture(swaps)
     }
 
@@ -138,10 +147,11 @@ final class EditorModel: ObservableObject {
         rig.onReset = { [weak self] in
             MainActor.assumeIsolated {
                 guard let self else { return }
+                self.pauseTransport()
                 if self.phase == .recording {
                     Task { await self.stop() }
                 } else {
-                    self.pauseTransport()
+                    Task { await self.settle() }
                 }
             }
         }
@@ -186,6 +196,7 @@ final class EditorModel: ObservableObject {
     private func showCurrent(at t: Double) async {
         if pending != nil { await rebuild(at: t); return }
         pauseTransport()
+        stale = false
         takeSpan = nil
         hasPending = false
         built = nil
@@ -247,6 +258,7 @@ final class EditorModel: ObservableObject {
     func scrub(to s: Double) {
         scrubbing = true
         pauseTransport()
+        if stale { Task { await settle() } }
         playhead = max(0, min(s, duration))
         player.seek(to: CMTime(seconds: playhead, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
     }
@@ -256,8 +268,20 @@ final class EditorModel: ObservableObject {
     func togglePlay() {
         if player.rate != 0 {
             pauseTransport()
+            Task { await settle() }
             return
         }
+        if stale || settleTask != nil {
+            Task {
+                await settle()
+                if phase == .idle, player.rate == 0 { playFromHead() }
+            }
+            return
+        }
+        playFromHead()
+    }
+
+    private func playFromHead() {
         var end = duration
         if let d = player.currentItem?.duration, d.isNumeric { end = min(end, d.seconds) }
         if end > 0, playhead >= end - 0.05 { playhead = 0 }
@@ -268,19 +292,32 @@ final class EditorModel: ObservableObject {
         player.pause()
         rig.stopPlayers()
         isPlaying = false
+        anchor = nil
+    }
+
+    /// Once the transport is stopped, swap in the pass that was recorded while it rolled.
+    private func settle() async {
+        if let t = settleTask { await t.value }
+        guard stale, player.rate == 0, phase == .idle else { return }
+        stale = false
+        let t = Task { await self.rebuild() }
+        settleTask = t
+        await t.value
+        settleTask = nil
     }
 
     /// Sound and picture both start from one host time: the engine sends timeline second `t`
     /// out at `host`, it is heard one output latency later, and the picture is pinned to that.
     @discardableResult
-    private func startPlayback(from t: Double, lead: Double = 0.15, baseOnly: Bool = false) -> CMTime? {
+    private func startPlayback(from t: Double, lead: Double = 0.15) -> CMTime? {
         guard player.currentItem != nil else { return nil }
         let host = mach_absolute_time() + AVAudioTime.hostTime(forSeconds: lead)
-        rig.play(from: t, atHost: host, baseOnly: baseOnly)
+        rig.play(from: t, atHost: host)
         let heard = CMClockMakeHostTimeFromSystemUnits(host)
             + CMTime(seconds: rig.outputLatency, preferredTimescale: 1_000_000_000)
         player.setRate(1, time: CMTime(seconds: t, preferredTimescale: 48_000), atHostTime: heard)
         isPlaying = true
+        anchor = (t, heard)
         return heard
     }
 
@@ -291,6 +328,8 @@ final class EditorModel: ObservableObject {
             return
         }
         pending?.blend = blend
+        // Stale: the rig is still playing the previous pass at the levels it was bounced with.
+        guard !stale else { return }
         let g = Pass.gains(blend)
         rig.setLevels(base: g.theirs, take: g.mine)
     }
@@ -341,6 +380,8 @@ final class EditorModel: ObservableObject {
 
     // MARK: Recording
 
+    /// Punch in. A rolling transport is left alone: the take is placed on whatever timeline is
+    /// already playing. From a standstill, playback starts right away and the take joins it.
     func record() async {
         guard phase == .idle, !arming else { return }
         arming = true
@@ -349,42 +390,36 @@ final class EditorModel: ObservableObject {
             await startCamera()
             guard captureReady else { return }
         }
-        if pending != nil { await commit() }
+        if player.rate == 0 { await settle() }
         guard phase == .idle else { return }
-        pauseTransport()
-        configureAudioSession()
 
-        var punchAt = playhead
-        var playBase = false
-        if case .video = base { playBase = punchAt < duration - 0.05 } else { punchAt = 0 }
-        recordPunch = CMTime(seconds: punchAt, preferredTimescale: 48_000)
-        rig.setLevels(base: 1, take: 1)
         let id = UUID().uuidString
-        capture.beginRecording(to: Scratch.file("take-\(id).mov"))
+        // Only on a first launch can the mic be missing from the running engine; then it restarts.
+        if !rig.micReady { pauseTransport() }
         rig.beginCapture(to: Scratch.file("take-\(id).caf"))
+        if player.rate == 0 || anchor == nil {
+            pauseTransport()
+            configureAudioSession()
+            let hasTimeline = player.currentItem != nil
+            if hasTimeline, playhead < duration - 0.05 { startPlayback(from: playhead) }
+            recordPunch = CMTime(seconds: hasTimeline ? playhead : 0, preferredTimescale: 48_000)
+        }
+        if let a = anchor {
+            recordPunch = CMTime(seconds: a.t, preferredTimescale: 48_000)
+            heardStart = a.heard
+        } else {
+            heardStart = nil
+        }
+        capture.beginRecording(to: Scratch.file("take-\(id).mov"))
+        // What you hear and see stays the pending pass. Its markers stay with it (they're in
+        // `pending`); markers tapped from here on belong to the new take.
+        swaps = []
+        selectedSwap = nil
+        takeSpan = nil
         phase = .recording
-        recordingFrom = punchAt
+        recordingFrom = anchor == nil ? recordPunch.seconds : playhead
         recordingElapsed = 0
-        heardStart = nil
         recordToken += 1
-        let token = recordToken
-
-        var waited = 0
-        while !capture.hasStarted && waited < 300 {
-            try? await Task.sleep(nanoseconds: 10_000_000)
-            waited += 1
-        }
-        if playBase {
-            _ = await player.seek(to: recordPunch, toleranceBefore: .zero, toleranceAfter: .zero)
-            if player.status == .readyToPlay, player.currentItem?.status == .readyToPlay {
-                _ = await player.preroll(atRate: 1)
-            }
-        }
-        // Stop may have been pressed while we were getting ready.
-        guard token == recordToken, phase == .recording else { return }
-        if playBase {
-            heardStart = startPlayback(from: punchAt, lead: 0.25, baseOnly: true)
-        }
         let began = Date()
         recordTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -393,34 +428,73 @@ final class EditorModel: ObservableObject {
         }
     }
 
+    /// Punch out. The transport keeps rolling; the pass you were hearing is flattened behind it
+    /// and the new take is laid on the result.
     func stop() async {
         guard phase == .recording else { return }
         recordToken += 1
         recordTimer?.invalidate()
         recordTimer = nil
-        pauseTransport()
         phase = .working
+        let newSwaps = swaps
         let mic = rig.endCapture()
-        guard let r = await capture.finishRecording() else {
-            status = "recording failed"
+        let old = pending
+        func giveUp(_ why: String) {
+            status = why
+            // Back to the pass that was (and still is) on the player.
+            swaps = old?.swaps ?? []
+            takeSpan = old == nil ? nil : built.map { $0.takeRange.start.seconds...$0.takeRange.end.seconds }
             recordingFrom = nil
+            recordingElapsed = 0
             phase = .idle
+        }
+        guard let r = await capture.finishRecording() else {
+            giveUp("recording failed")
             return
         }
-        // Everything below is on the host clock. `anchor` is the instant base time `recordPunch`
-        // was heard; the picture and the sound each land wherever their own first sample fell
-        // relative to it. With no base playing, the take's first frame is the anchor.
-        let anchor = heardStart ?? r.start
-        let punch = recordPunch + (r.start - anchor)
+        // Everything below is on the host clock. `mark` is the instant timeline second
+        // `recordPunch` was heard; the picture and the sound each land wherever their own first
+        // sample fell relative to it. With nothing playing, the take's first frame is the mark.
+        let mark = heardStart ?? r.start
+        let punch = recordPunch + (r.start - mark)
         var audioPunch = punch
-        if let mic { audioPunch = recordPunch + (mic.start - anchor) }
-        pending = Pass(base: base, takeURL: r.url, takeAudioURL: mic?.url, punch: punch,
-                       audioPunch: audioPunch, swaps: swaps, blend: blend)
+        if let mic { audioPunch = recordPunch + (mic.start - mark) }
+
+        // Show the take on the strip right away; nothing audible changes yet.
+        let takeLen = ((try? await AVURLAsset(url: r.url).load(.duration)) ?? .zero).seconds
+        let from = max(0, punch.seconds)
+        let to = max(from, punch.seconds + takeLen)
+        duration = max(duration, to)
+        takeSpan = from...to
         recordingFrom = nil
         recordingElapsed = 0
+
+        if let old {
+            // The new take was played to this pass, so it goes down first. Same timeline, so the
+            // take's offsets carry over to the bounced base unchanged.
+            status = "bouncing…"
+            do {
+                let b = try await Bounce.build(old)
+                let out = Scratch.file("bounce-\(history.count)-\(UUID().uuidString.prefix(6)).mp4")
+                try await Bounce.export(b, to: out)
+                history.append(.video(out))
+                hasBase = true
+                baseDuration = b.duration.seconds
+                status = ""
+            } catch {
+                giveUp("bounce failed: \(error.localizedDescription)")
+                return
+            }
+        }
+        pending = Pass(base: base, takeURL: r.url, takeAudioURL: mic?.url, punch: punch,
+                       audioPunch: audioPunch, swaps: newSwaps, blend: blend)
+        swaps = newSwaps
+        hasPending = true
+        updateUndo()
+        stale = true
         phase = .idle
-        await rebuild(at: max(0, recordPunch.seconds - 1))
-        if pending != nil, phase == .idle { startPlayback(from: playhead) }
+        await settle() // no-op while still rolling; then it happens on the next pause, scrub or play
+        if old != nil { await refreshThumbnails() }
     }
 
     /// Re-renders the picture of the pending take (after a picture change). Blend never needs this.
@@ -429,13 +503,13 @@ final class EditorModel: ObservableObject {
         p.swaps = swaps
         p.blend = blend
         pending = p
-        let when = t ?? playhead
         let wasPlaying = player.rate != 0
         pauseTransport()
+        stale = false
         do {
             let b = try await Bounce.build(p, audio: false)
-            built = b
             let sound = await baseAudioURL()
+            built = b
             let item = AVPlayerItem(asset: b.composition)
             item.videoComposition = b.videoComposition
             player.replaceCurrentItem(with: item)
@@ -444,9 +518,10 @@ final class EditorModel: ObservableObject {
             applyBlend()
             still = nil
             duration = b.duration.seconds
+            if case .video = p.base { baseDuration = b.baseDuration.seconds }
             takeSpan = b.takeRange.start.seconds...b.takeRange.end.seconds
             hasPending = true
-            await seek(when)
+            await seek(t ?? playhead)
             if wasPlaying { startPlayback(from: playhead) }
         } catch {
             status = "mix error: \(error.localizedDescription)"
@@ -456,8 +531,10 @@ final class EditorModel: ObservableObject {
 
     /// Flattens the pending take into a new base video (scratch only).
     func commit() async {
-        guard let p = pending else { return }
+        guard pending != nil else { return }
         pauseTransport()
+        await settleTask?.value
+        guard let p = pending else { return }
         let t = playhead
         phase = .working
         status = "bouncing…"
@@ -480,6 +557,8 @@ final class EditorModel: ObservableObject {
     func undo() async {
         guard phase == .idle else { return }
         pauseTransport()
+        await settleTask?.value
+        guard phase == .idle else { return }
         if pending != nil {
             pending = nil
         } else if history.count > 1 {
