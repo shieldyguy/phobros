@@ -1,0 +1,68 @@
+name: Phobros
+options:
+  bundleIdPrefix: com.lunchfirm
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    CODE_SIGN_STYLE: Automatic
+    TARGETED_DEVICE_FAMILY: "1"
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+
+targets:
+  Phobros:
+    type: application
+    platform: iOS
+    scheme: {}
+    sources:
+      - App
+      - Shared
+    resources:
+      - App/Assets.xcassets
+    dependencies:
+      - target: PhobrosMessages
+        embed: true
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Phobros
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UIBackgroundModes: [audio]
+        NSMicrophoneUsageDescription: Phobros records your part while the backing track plays.
+        NSCameraUsageDescription: Phobros films your part to go with the recording.
+        ITSAppUsesNonExemptEncryption: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.lunchfirm.phobros
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+
+  PhobrosMessages:
+    type: app-extension.messages
+    platform: iOS
+    sources:
+      - Messages
+      - Shared
+    resources:
+      - Messages/Assets.xcassets
+    info:
+      path: Messages/Info.plist
+      properties:
+        CFBundleDisplayName: Phobros
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSMicrophoneUsageDescription: Phobros records your part while the backing track plays.
+        NSCameraUsageDescription: Phobros films your part to go with the recording.
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.message-payload-provider
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).MessagesViewController
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.lunchfirm.phobros.messages
+        ASSETCATALOG_COMPILER_APPICON_NAME: "iMessage App Icon"
