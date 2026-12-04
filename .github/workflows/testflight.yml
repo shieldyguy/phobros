@@ -36,21 +36,7 @@ jobs:
           # Newest release Xcode, chosen by environment instead of a sudo xcode-select.
           XC=$(ls -d /Applications/Xcode_*.app | grep -vi beta | sort -V | tail -1)
           echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
-          export DEVELOPER_DIR="$XC/Contents/Developer"
           echo "Using $XC"
-
-          # Everything Xcode needs is cold on a fresh runner and the first use of each tool is slow.
-          # Start pulling Xcode, the asset compiler, the Swift compiler and the SDK modules the app
-          # imports off disk now, in the background, so the archive step finds them warm.
-          (
-            mkdir -p "$RUNNER_TEMP/warm" && cd "$RUNNER_TEMP/warm"
-            xcodebuild -version &
-            xcrun actool "$GITHUB_WORKSPACE/App/Assets.xcassets" --compile . --platform iphoneos \
-              --minimum-deployment-target 17.0 --app-icon AppIcon --output-partial-info-plist warm.plist &
-            cat "$GITHUB_WORKSPACE"/{App,Shared,Messages}/*.swift | grep -E '^import [A-Za-z]+$' | sort -u > warm.swift
-            xcrun --sdk iphoneos swiftc -target arm64-apple-ios17.0 -O -wmo -c warm.swift -o warm.o &
-            wait
-          ) >/dev/null 2>&1 </dev/null &
 
           # Prebuilt xcodegen straight from its release page (about a second); Homebrew as the fallback.
           if curl -fsSL --retry 2 -o "$RUNNER_TEMP/xcodegen.zip" \
