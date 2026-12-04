@@ -996,17 +996,15 @@ struct ExtensionHome: View {
             pickerItem = nil
             request { await Loader.picked(item) }
         }
-        .confirmationDialog("Start something new?", isPresented: $askDiscard, titleVisibility: .visible) {
-            Button("Discard my take", role: .destructive) {
+        .confirmationDialog("Discard your take?", isPresented: $askDiscard, titleVisibility: .visible) {
+            Button("Discard", role: .destructive) {
                 if let q = queued { go(q) }
                 queued = nil
             }
-            Button("Keep working") {
+            Button("Keep") {
                 queued = nil
                 editing = true
             }
-        } message: {
-            Text("Your current overdub hasn't been sent. Anything you already sent stays.")
         }
     }
 

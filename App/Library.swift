@@ -61,17 +61,15 @@ struct LibraryView: View {
                     .padding(.horizontal).padding(.bottom, 6)
                 }
             }
-            .confirmationDialog("Start something new?", isPresented: $askDiscard, titleVisibility: .visible) {
-                Button("Discard my take", role: .destructive) {
+            .confirmationDialog("Discard your take?", isPresented: $askDiscard, titleVisibility: .visible) {
+                Button("Discard", role: .destructive) {
                     if let q = queued { go(q.id, q.load) }
                     queued = nil
                 }
-                Button("Keep working") {
+                Button("Keep") {
                     queued = nil
                     editing = true
                 }
-            } message: {
-                Text("Your current overdub hasn't been saved. Anything you already saved or sent stays.")
             }
             .overlay {
                 if denied {
