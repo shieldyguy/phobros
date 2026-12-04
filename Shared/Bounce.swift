@@ -64,6 +64,10 @@ enum Bounce {
         let baseDuration: CMTime
         /// Same composition, new picture cuts. Cheap enough to swap onto a playing item.
         let picture: ([Double]) -> AVVideoComposition
+        /// A track only points weakly at its asset, and inserting a track whose asset is gone
+        /// fails (AVFoundation -11800 > -12780; reproduced in scripts/repro/insert.swift).
+        /// Every source asset is held here for as long as the composition is.
+        let sources: [AVAsset]
     }
 
     static let fade = CMTime(value: 2, timescale: 1000) // 2 ms in and out on every take
@@ -113,10 +117,12 @@ enum Bounce {
     /// uses it in place of the source's own audio track, so no codec or channel layout can trip it.
     static func build(_ p: Pass, audio: Bool = true, baseSound: URL? = nil) async throws -> Built {
         let comp = AVMutableComposition()
+        var sources: [AVAsset] = []
         try requireFile(p.takeURL, "take video")
         if let u = p.takeAudioURL { try requireFile(u, "take audio") }
         if case .video(let u) = p.base { try requireFile(u, "base video") }
         let take = AVURLAsset(url: p.takeURL)
+        sources.append(take)
         let takeDur = try await take.load(.duration)
         var from = CMTime.zero
         var at = q(p.punch)
@@ -131,6 +137,7 @@ enum Bounce {
         var aSrc: AVAssetTrack?
         if let u = p.takeAudioURL {
             let sound = AVURLAsset(url: u)
+            sources.append(sound)
             if let d = try? await sound.load(.duration), d.isNumeric {
                 if aAt < .zero { aFrom = .zero - aAt; aAt = .zero }
                 aLen = d - aFrom
@@ -153,6 +160,7 @@ enum Bounce {
         var bvRange: CMTimeRange?
         if let baseURL {
             let base = AVURLAsset(url: baseURL)
+            sources.append(base)
             baseDur = try await base.load(.duration)
             guard baseDur.isNumeric else { throw PhobrosError.exportFailed }
             let whole = CMTimeRange(start: .zero, duration: baseDur)
@@ -166,12 +174,14 @@ enum Bounce {
                 if let u = baseSound {
                     // File frame n is base time n / rate, so it sits at zero.
                     let pcm = AVURLAsset(url: u)
+                    sources.append(pcm)
                     if let t = try? await pcm.loadTracks(withMediaType: .audio).first,
                        let d = try? await pcm.load(.duration), d.isNumeric,
                        let got = try? await lay(t, CMTimeRange(start: .zero, duration: d), at: .zero, in: comp, .audio) {
                         ba = got.track
                     } else if let wav = try? AudioConvert.wav(u) {
                         let w = AVURLAsset(url: wav)
+                        sources.append(w)
                         if let t = try? await w.loadTracks(withMediaType: .audio).first,
                            let d = try? await w.load(.duration), d.isNumeric,
                            let got = try? await lay(t, CMTimeRange(start: .zero, duration: d), at: .zero, in: comp, .audio) {
@@ -210,8 +220,10 @@ enum Bounce {
             } catch {
                 // Some float PCM files won't go into a composition; plain 16-bit WAV of the same
                 // samples always does, with identical timing.
-                guard let u = p.takeAudioURL, let wav = try? AudioConvert.wav(u),
-                      let wt = try await AVURLAsset(url: wav).loadTracks(withMediaType: .audio).first else { throw error }
+                guard let u = p.takeAudioURL, let wav = try? AudioConvert.wav(u) else { throw error }
+                let wa = AVURLAsset(url: wav)
+                sources.append(wa)
+                guard let wt = try await wa.loadTracks(withMediaType: .audio).first else { throw error }
                 if let got = try await lay(wt, want, at: aAt, in: comp, .audio, label: "take audio wav") {
                     ta = got.track
                     aRange = got.range
@@ -298,7 +310,7 @@ enum Bounce {
         mix.inputParameters = params
 
         return Built(composition: comp, videoComposition: vc, audioMix: mix, takeRange: takeRange,
-                     duration: total, baseDuration: baseDur, picture: picture)
+                     duration: total, baseDuration: baseDur, picture: picture, sources: sources)
     }
 
     // MARK: Flattening

@@ -765,12 +765,20 @@ struct Filmstrip: View {
                 .clipShape(RoundedRectangle(cornerRadius: 6))
                 .offset(x: x0, y: thumbTop)
 
-                // Picture lane: red = mine on screen, blue = theirs.
+                // Picture lane: which one is on screen, then or now.
                 ForEach(model.pictureSegments) { seg in
                     Rectangle()
                         .fill(seg.mine ? Theme.now : Theme.then)
                         .frame(width: max(1, CGFloat(seg.end - seg.start) * pps), height: 6)
                         .offset(x: x0 + CGFloat(seg.start) * pps, y: thumbTop + thumbH + 4)
+                }
+
+                // Take lane: where "now" exists at all, on screen or not.
+                if let span = model.takeSpan ?? model.recordingFrom.map({ $0...($0 + model.recordingElapsed) }) {
+                    Capsule()
+                        .fill(Theme.now)
+                        .frame(width: max(3, CGFloat(span.upperBound - span.lowerBound) * pps), height: 3)
+                        .offset(x: x0 + CGFloat(span.lowerBound) * pps, y: thumbTop + thumbH + 13)
                 }
 
                 ForEach(model.swaps.indices, id: \.self) { i in
@@ -804,7 +812,7 @@ struct Filmstrip: View {
                 .onEnded { _ in pinchStart = nil })
             .simultaneousGesture(TapGesture().onEnded { model.selectedSwap = nil })
         }
-        .frame(height: 84)
+        .frame(height: 90)
     }
 
     private func marker(_ i: Int, x: CGFloat, pps: CGFloat) -> some View {
