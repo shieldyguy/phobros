@@ -1,0 +1,13 @@
+name: Repro
+on: workflow_dispatch
+jobs:
+  repro:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          XC=$(ls -d /Applications/Xcode_*.app | grep -vi beta | sort -V | tail -1)
+          sudo xcode-select -s "$XC"
+          mkdir r && cp scripts/repro/insert.swift r/main.swift
+          swiftc -O -parse-as-library -o r/repro r/main.swift 2>/dev/null || swiftc -o r/repro r/main.swift
+          ./r/repro
