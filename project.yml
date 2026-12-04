@@ -38,6 +38,8 @@ targets:
         UIBackgroundModes: [audio]
         NSMicrophoneUsageDescription: Phobros records your part while the backing track plays.
         NSCameraUsageDescription: Phobros films your part to go with the recording.
+        NSPhotoLibraryUsageDescription: Phobros shows your videos and photos so you can play along with them.
+        NSPhotoLibraryAddUsageDescription: Phobros saves the videos you make to Photos.
         ITSAppUsesNonExemptEncryption: false
     settings:
       base:
@@ -61,6 +63,8 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSMicrophoneUsageDescription: Phobros records your part while the backing track plays.
         NSCameraUsageDescription: Phobros films your part to go with the recording.
+        NSPhotoLibraryUsageDescription: Phobros shows your videos and photos so you can play along with them.
+        NSPhotoLibraryAddUsageDescription: Phobros saves the videos you make to Photos.
         NSExtension:
           NSExtensionPointIdentifier: com.apple.message-payload-provider
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).MessagesViewController

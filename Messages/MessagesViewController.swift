@@ -3,11 +3,11 @@ import SwiftUI
 import UIKit
 
 class MessagesViewController: MSMessagesAppViewController {
-    private let model = OverdubModel()
+    private let model = EditorModel()
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        let root = OverdubView(model: model, onSend: { [weak self] url in
+        let root = ExtensionHome(model: model, onSend: { [weak self] url in
             self?.send(url)
         })
         let host = UIHostingController(rootView: root)
@@ -25,13 +25,12 @@ class MessagesViewController: MSMessagesAppViewController {
 
     override func didBecomeActive(with conversation: MSConversation) {
         super.didBecomeActive(with: conversation)
-        model.refreshClipboard()
         requestPresentationStyle(.expanded)
     }
 
     override func didResignActive(with conversation: MSConversation) {
         super.didResignActive(with: conversation)
-        model.stopCapture()
+        model.stopCamera()
     }
 
     private func send(_ url: URL) {
