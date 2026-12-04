@@ -21,7 +21,8 @@ final class EditorModel: ObservableObject {
     @Published var playhead: Double = 0
     @Published private(set) var isPlaying = false
     @Published private(set) var thumbnails: [UIImage] = []
-    @Published private(set) var takeSpan: ClosedRange<Double>?
+    /// Where the pending pass's clips sit on the timeline.
+    @Published private(set) var takeSpans: [ClosedRange<Double>] = []
     @Published private(set) var recordingFrom: Double?
     @Published private(set) var recordingElapsed: Double = 0
     @Published private(set) var still: UIImage?
@@ -57,6 +58,7 @@ final class EditorModel: ObservableObject {
     private var arming = false
     private let rig = AudioRig()
     private var built: Bounce.Built?
+    private var swapsBefore: [Double] = []
     private var baseAudio: [URL: Task<URL?, Never>] = [:]
     /// Why the last bounce needed a fallback encoder, if it did. Empty when the first try worked.
     private var bounceNote = ""
@@ -79,6 +81,13 @@ final class EditorModel: ObservableObject {
 
     var hasResult: Bool { hasPending || history.count > 1 }
 
+    /// Every clip of the pass, plus the one being recorded right now.
+    var liveSpans: [ClosedRange<Double>] {
+        var spans = takeSpans
+        if let from = recordingFrom { spans.append(from...(from + recordingElapsed)) }
+        return spans
+    }
+
     /// A photo (or nothing) has no length of its own: the take sets it.
     var takeSetsLength: Bool {
         if case .video = base { return false }
@@ -92,15 +101,16 @@ final class EditorModel: ObservableObject {
 
     /// The picture lane under the filmstrip: same rule the bounce uses.
     var pictureSegments: [PictureLogic.Seg] {
-        let span: ClosedRange<Double>? = takeSpan ?? recordingFrom.map { $0...($0 + recordingElapsed) }
-        guard let span else { return [] }
+        var spans = takeSpans
+        if let from = recordingFrom { spans.append(from...(from + recordingElapsed)) }
+        guard !spans.isEmpty else { return [] }
         let baseEnd: Double?
         switch base {
         case .none: baseEnd = nil
         case .still: baseEnd = displayDuration
         case .video: baseEnd = baseDuration
         }
-        return PictureLogic.segments(baseEnd: baseEnd, takeStart: span.lowerBound, takeEnd: span.upperBound,
+        return PictureLogic.segments(baseEnd: baseEnd, takes: spans.map { (start: $0.lowerBound, end: $0.upperBound) },
                                      total: displayDuration, swaps: swaps)
     }
 
@@ -180,7 +190,7 @@ final class EditorModel: ObservableObject {
         pauseTransport()
         player.replaceCurrentItem(with: nil)
         rig.setBase(nil)
-        rig.setTake(nil, offset: 0)
+        rig.setTakes([])
         baseAudio = [:]
         bounceNote = ""
         Scratch.clear()
@@ -215,12 +225,12 @@ final class EditorModel: ObservableObject {
         if pending != nil { await rebuild(at: t); return }
         pauseTransport()
         stale = false
-        takeSpan = nil
+        takeSpans = []
         hasPending = false
         built = nil
         swaps = []
         selectedSwap = nil
-        rig.setTake(nil, offset: 0)
+        rig.setTakes([])
         rig.setBase(await baseAudioURL())
         rig.setLevels(base: 1, take: 1)
         switch base {
@@ -453,11 +463,10 @@ final class EditorModel: ObservableObject {
             heardStart = nil
         }
         capture.beginRecording(to: Scratch.file("take-\(id).mov"))
-        // What you hear and see stays the pending pass. Its markers stay with it (they're in
-        // `pending`); markers tapped from here on belong to the new take.
-        swaps = []
+        // What you hear and see stays the pending pass, clips and markers included. Whether this
+        // recording joins that pass or starts a new one is decided at punch-out, by overlap.
+        swapsBefore = swaps
         selectedSwap = nil
-        takeSpan = nil
         phase = .recording
         recordingFrom = anchor == nil ? recordPunch.seconds : playhead
         recordingElapsed = 0
@@ -478,14 +487,17 @@ final class EditorModel: ObservableObject {
         recordTimer?.invalidate()
         recordTimer = nil
         phase = .working
-        let newSwaps = swaps
+        let allSwaps = swaps
+        var newSwaps = swaps
+        for s in swapsBefore { if let i = newSwaps.firstIndex(of: s) { newSwaps.remove(at: i) } }
+        let spansBefore = takeSpans
         let mic = rig.endCapture()
         let old = pending
         func giveUp(_ why: String) {
             status = why
             // Back to the pass that was (and still is) on the player.
             swaps = old?.swaps ?? []
-            takeSpan = old == nil ? nil : built.map { $0.takeRange.start.seconds...$0.takeRange.end.seconds }
+            takeSpans = old == nil ? [] : spansBefore
             recordingFrom = nil
             recordingElapsed = 0
             phase = .idle
@@ -507,37 +519,51 @@ final class EditorModel: ObservableObject {
         let from = max(0, punch.seconds)
         let to = max(from, punch.seconds + takeLen)
         duration = max(duration, to)
-        takeSpan = from...to
+        let span = from...to
+        takeSpans = spansBefore + [span]
         recordingFrom = nil
         recordingElapsed = 0
+        let clip = Clip(takeURL: r.url, takeAudioURL: mic?.url, punch: punch, audioPunch: audioPunch)
+        let overlaps = spansBefore.contains { max($0.lowerBound, span.lowerBound) < min($0.upperBound, span.upperBound) }
 
-        if let old {
-            // The new take was played to this pass, so it goes down first. Same timeline, so the
-            // take's offsets carry over to the bounced base unchanged.
-            status = "bouncing…"
-            do {
-                let sound = await baseAudioURL()
-                let out = Scratch.file("bounce-\(history.count)-\(UUID().uuidString.prefix(6)).mp4")
-                let done = try await Bounce.flatten(old, baseSound: sound, to: out)
-                history.append(.video(out))
-                hasBase = true
-                baseDuration = done.built.duration.seconds
-                bounceNote = done.note
-                status = done.note
-            } catch {
-                giveUp("bounce failed: \(Diag.chain(error))")
-                return
+        if var same = old, !overlaps {
+            // Empty stretch of the timeline: it simply joins the pass. Nothing is flattened.
+            same.clips.append(clip)
+            same.swaps = allSwaps
+            pending = same
+            swaps = allSwaps
+        } else {
+            if let old {
+                // Recorded over one of the pass's own clips, so that pass goes down first. Same
+                // timeline, so the new clip's offsets carry over to the bounced base unchanged.
+                // The transport is parked for it: commit() bounces this way and is known to work.
+                pauseTransport()
+                await settleTask?.value
+                status = "bouncing…"
+                do {
+                    let sound = await baseAudioURL()
+                    let out = Scratch.file("bounce-\(history.count)-\(UUID().uuidString.prefix(6)).mp4")
+                    let done = try await Bounce.flatten(old, baseSound: sound, to: out)
+                    history.append(.video(out))
+                    hasBase = true
+                    baseDuration = done.built.duration.seconds
+                    bounceNote = done.note
+                    status = done.note
+                } catch {
+                    giveUp("bounce failed: \(Diag.chain(error))")
+                    return
+                }
             }
+            pending = Pass(base: base, clips: [clip], swaps: newSwaps, blend: blend)
+            swaps = newSwaps
+            takeSpans = [span]
         }
-        pending = Pass(base: base, takeURL: r.url, takeAudioURL: mic?.url, punch: punch,
-                       audioPunch: audioPunch, swaps: newSwaps, blend: blend)
-        swaps = newSwaps
         hasPending = true
         updateUndo()
         stale = true
         phase = .idle
         await settle() // no-op while still rolling; then it happens on the next pause, scrub or play
-        if old != nil { await refreshThumbnails() }
+        if old != nil, overlaps { await refreshThumbnails() }
     }
 
     /// Re-renders the picture of the pending take (after a picture change). Blend never needs this.
@@ -557,12 +583,12 @@ final class EditorModel: ObservableObject {
             item.videoComposition = b.videoComposition
             player.replaceCurrentItem(with: item)
             rig.setBase(sound)
-            rig.setTake(p.takeAudioURL, offset: p.audioPunch.seconds)
+            rig.setTakes(p.clips.compactMap { c in c.takeAudioURL.map { (url: $0, offset: c.audioPunch.seconds) } })
             applyBlend()
             still = nil
             duration = b.duration.seconds
             if case .video = p.base { baseDuration = b.baseDuration.seconds }
-            takeSpan = b.takeRange.start.seconds...b.takeRange.end.seconds
+            takeSpans = b.takeRanges.map { $0.start.seconds...$0.end.seconds }
             hasPending = true
             await seek(t ?? playhead)
             if wasPlaying { startPlayback(from: playhead) }
@@ -605,7 +631,11 @@ final class EditorModel: ObservableObject {
         pauseTransport()
         await settleTask?.value
         guard phase == .idle else { return }
-        if pending != nil {
+        if var p = pending, p.clips.count > 1 {
+            // One clip at a time, newest first.
+            p.clips.removeLast()
+            pending = p
+        } else if pending != nil {
             pending = nil
         } else if history.count > 1 {
             history.removeLast()
@@ -811,7 +841,7 @@ struct Filmstrip: View {
                 }
 
                 // Take lane: where "now" exists at all, on screen or not.
-                if let span = model.takeSpan ?? model.recordingFrom.map({ $0...($0 + model.recordingElapsed) }) {
+                ForEach(Array(model.liveSpans.enumerated()), id: \.offset) { _, span in
                     Capsule()
                         .fill(Theme.now)
                         .frame(width: max(3, CGFloat(span.upperBound - span.lowerBound) * pps), height: 3)

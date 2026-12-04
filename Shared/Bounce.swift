@@ -33,9 +33,8 @@ enum Base {
     case still(UIImage)
 }
 
-/// One overdub: a take laid onto a base, not yet flattened.
-struct Pass {
-    let base: Base
+/// One recording: a stretch of picture and its sound.
+struct Clip {
     /// Picture only. The sound is its own file because it's recorded on its own clock path.
     let takeURL: URL
     let takeAudioURL: URL?
@@ -43,6 +42,13 @@ struct Pass {
     let punch: CMTime
     /// The same for the take's audio file.
     let audioPunch: CMTime
+}
+
+/// One overdub layer: any number of clips that don't overlap each other, laid onto a base,
+/// not yet flattened. Recording somewhere that's still empty just adds a clip.
+struct Pass {
+    let base: Base
+    var clips: [Clip]
     /// Swap markers (timeline seconds). Each one toggles whose picture is on screen.
     var swaps: [Double]
     /// 0 = all theirs, 1 = all mine, 0.5 = both at full level.
@@ -59,7 +65,7 @@ enum Bounce {
         let composition: AVComposition
         let videoComposition: AVVideoComposition
         let audioMix: AVAudioMix
-        let takeRange: CMTimeRange
+        let takeRanges: [CMTimeRange]
         let duration: CMTime
         let baseDuration: CMTime
         /// Same composition, new picture cuts. Cheap enough to swap onto a playing item.
@@ -118,39 +124,56 @@ enum Bounce {
     static func build(_ p: Pass, audio: Bool = true, baseSound: URL? = nil) async throws -> Built {
         let comp = AVMutableComposition()
         var sources: [AVAsset] = []
-        try requireFile(p.takeURL, "take video")
-        if let u = p.takeAudioURL { try requireFile(u, "take audio") }
         if case .video(let u) = p.base { try requireFile(u, "base video") }
-        let take = AVURLAsset(url: p.takeURL)
-        sources.append(take)
-        let takeDur = try await take.load(.duration)
-        var from = CMTime.zero
-        var at = q(p.punch)
-        if at < .zero { from = .zero - at; at = .zero }
-        guard takeDur.isNumeric else { throw PhobrosError.emptyTake }
-        let takeLen = takeDur - from
-        guard takeLen > .zero else { throw PhobrosError.emptyTake }
+        guard !p.clips.isEmpty else { throw PhobrosError.emptyTake }
 
-        var aFrom = CMTime.zero
-        var aAt = q(p.audioPunch)
-        var aLen = CMTime.zero
-        var aSrc: AVAssetTrack?
-        if let u = p.takeAudioURL {
-            let sound = AVURLAsset(url: u)
-            sources.append(sound)
-            if let d = try? await sound.load(.duration), d.isNumeric {
-                if aAt < .zero { aFrom = .zero - aAt; aAt = .zero }
-                aLen = d - aFrom
-                if aLen > .zero { aSrc = try? await sound.loadTracks(withMediaType: .audio).first }
-            }
+        // Where each clip's picture and sound sit on the timeline.
+        struct Plan {
+            let take: AVURLAsset
+            let audioURL: URL?
+            let from: CMTime, at: CMTime, len: CMTime
+            let aFrom: CMTime, aAt: CMTime, aLen: CMTime
+            let aSrc: AVAssetTrack?
         }
-        if aSrc == nil { aLen = .zero }
+        var plans: [Plan] = []
+        var needed = CMTime.zero
+        for c in p.clips {
+            try requireFile(c.takeURL, "take video")
+            if let u = c.takeAudioURL { try requireFile(u, "take audio") }
+            let take = AVURLAsset(url: c.takeURL)
+            sources.append(take)
+            let takeDur = try await take.load(.duration)
+            var from = CMTime.zero
+            var at = q(c.punch)
+            if at < .zero { from = .zero - at; at = .zero }
+            guard takeDur.isNumeric else { throw PhobrosError.emptyTake }
+            let takeLen = takeDur - from
+            guard takeLen > .zero else { throw PhobrosError.emptyTake }
+
+            var aFrom = CMTime.zero
+            var aAt = q(c.audioPunch)
+            var aLen = CMTime.zero
+            var aSrc: AVAssetTrack?
+            if let u = c.takeAudioURL {
+                let sound = AVURLAsset(url: u)
+                sources.append(sound)
+                if let d = try? await sound.load(.duration), d.isNumeric {
+                    if aAt < .zero { aFrom = .zero - aAt; aAt = .zero }
+                    aLen = d - aFrom
+                    if aLen > .zero { aSrc = try? await sound.loadTracks(withMediaType: .audio).first }
+                }
+            }
+            if aSrc == nil { aLen = .zero }
+            plans.append(Plan(take: take, audioURL: c.takeAudioURL, from: from, at: at, len: takeLen,
+                              aFrom: aFrom, aAt: aAt, aLen: aLen, aSrc: aSrc))
+            needed = CMTimeMaximum(needed, CMTimeMaximum(at + takeLen, aAt + aLen))
+        }
 
         let baseURL: URL?
         switch p.base {
         case .none: baseURL = nil
         case .video(let u): baseURL = u
-        case .still(let img): baseURL = try await StillVideo.make(img, duration: CMTimeMaximum(at + takeLen, aAt + aLen))
+        case .still(let img): baseURL = try await StillVideo.make(img, duration: needed)
         }
 
         var baseDur = CMTime.zero
@@ -196,48 +219,52 @@ enum Bounce {
             }
         }
 
-        var takeRange = CMTimeRange(start: at, duration: takeLen)
-        var tv: AVMutableCompositionTrack?
-        var ta: AVMutableCompositionTrack?
-        var tSrc: AVAssetTrack?
-        var tvRange: CMTimeRange?
-        if let t = try await take.loadTracks(withMediaType: .video).first,
-           let got = try await lay(t, CMTimeRange(start: from, duration: takeLen), at: at, in: comp, .video,
-                                  label: "take video") {
-            tv = got.track
-            tvRange = got.range
-            takeRange = got.range
-            tSrc = t
-        }
-        var aRange = CMTimeRange(start: aAt, duration: aLen)
-        if audio, let t = aSrc {
-            let want = CMTimeRange(start: aFrom, duration: aLen)
-            do {
-                if let got = try await lay(t, want, at: aAt, in: comp, .audio, label: "take audio") {
-                    ta = got.track
-                    aRange = got.range
-                }
-            } catch {
-                // Some float PCM files won't go into a composition; plain 16-bit WAV of the same
-                // samples always does, with identical timing.
-                guard let u = p.takeAudioURL, let wav = try? AudioConvert.wav(u) else { throw error }
-                let wa = AVURLAsset(url: wav)
-                sources.append(wa)
-                guard let wt = try await wa.loadTracks(withMediaType: .audio).first else { throw error }
-                if let got = try await lay(wt, want, at: aAt, in: comp, .audio, label: "take audio wav") {
-                    ta = got.track
-                    aRange = got.range
+        // Each clip gets its own picture track and its own sound track.
+        var tvs: [(track: AVMutableCompositionTrack?, range: CMTimeRange, src: AVAssetTrack?)] = []
+        var tas: [(track: AVMutableCompositionTrack, range: CMTimeRange)] = []
+        var timeline = baseDur
+        for pl in plans {
+            var takeRange = CMTimeRange(start: pl.at, duration: pl.len)
+            var tv: AVMutableCompositionTrack?
+            var tSrc: AVAssetTrack?
+            if let t = try await pl.take.loadTracks(withMediaType: .video).first,
+               let got = try await lay(t, CMTimeRange(start: pl.from, duration: pl.len), at: pl.at, in: comp, .video,
+                                      label: "take video") {
+                tv = got.track
+                takeRange = got.range
+                tSrc = t
+            }
+            tvs.append((tv, takeRange, tSrc))
+            var aRange = CMTimeRange(start: pl.aAt, duration: pl.aLen)
+            if audio, let t = pl.aSrc {
+                let want = CMTimeRange(start: pl.aFrom, duration: pl.aLen)
+                do {
+                    if let got = try await lay(t, want, at: pl.aAt, in: comp, .audio, label: "take audio") {
+                        tas.append((got.track, got.range))
+                        aRange = got.range
+                    }
+                } catch {
+                    // Some float PCM files won't go into a composition; plain 16-bit WAV of the same
+                    // samples always does, with identical timing.
+                    guard let u = pl.audioURL, let wav = try? AudioConvert.wav(u) else { throw error }
+                    let wa = AVURLAsset(url: wav)
+                    sources.append(wa)
+                    guard let wt = try await wa.loadTracks(withMediaType: .audio).first else { throw error }
+                    if let got = try await lay(wt, want, at: pl.aAt, in: comp, .audio, label: "take audio wav") {
+                        tas.append((got.track, got.range))
+                        aRange = got.range
+                    }
                 }
             }
+            timeline = CMTimeMaximum(timeline, CMTimeMaximum(takeRange.end, aRange.end))
         }
         // The bounce is exactly as long as what is in it; the preview has no sound tracks, so its
         // timeline is worked out from where the sound would be.
-        let timeline = CMTimeMaximum(baseDur, CMTimeMaximum(takeRange.end, aRange.end))
         let total = audio ? comp.duration : CMTimeMaximum(timeline, comp.duration)
         guard total.isNumeric, total > .zero else { throw PhobrosError.emptyTake }
 
         // Picture: one at a time, decided by PictureLogic from the swap markers.
-        let pictureSrc = bSrc ?? tSrc
+        let pictureSrc = bSrc ?? tvs.compactMap(\.src).first
         var render = CGSize(width: 1080, height: 1920)
         if let pictureSrc {
             let s = try await orientedSize(pictureSrc)
@@ -245,13 +272,15 @@ enum Bounce {
         }
         render = CGSize(width: (render.width / 2).rounded() * 2, height: (render.height / 2).rounded() * 2)
         let bT = bSrc == nil ? CGAffineTransform.identity : try await fit(bSrc!, into: render)
-        let tT = tSrc == nil ? CGAffineTransform.identity : try await fit(tSrc!, into: render)
+        var tTs: [CGAffineTransform] = []
+        for tv in tvs {
+            if let src = tv.src { tTs.append(try await fit(src, into: render)) } else { tTs.append(.identity) }
+        }
         let baseEnd: Double? = bvRange?.end.seconds
-        let tStart = takeRange.start.seconds, tEnd = takeRange.end.seconds
+        let takeSpans = tvs.map { (start: $0.range.start.seconds, end: $0.range.end.seconds) }
 
         let picture: ([Double]) -> AVVideoComposition = { swaps in
-            let segs = PictureLogic.segments(baseEnd: baseEnd, takeStart: tStart, takeEnd: tEnd,
-                                             total: total.seconds, swaps: swaps)
+            let segs = PictureLogic.segments(baseEnd: baseEnd, takes: takeSpans, total: total.seconds, swaps: swaps)
             // The instructions tile [0, total] by construction: each starts where the last ended,
             // none is empty, none passes `total`, and whatever is left over is closed with black.
             var instructions: [AVMutableVideoCompositionInstruction] = []
@@ -275,7 +304,11 @@ enum Bounce {
             for (i, seg) in segs.enumerated() {
                 let end = i == segs.count - 1 ? total
                     : CMTimeMinimum(total, CMTime(seconds: seg.end, preferredTimescale: 600))
-                if seg.mine { add(to: end, tv, tT, tvRange) } else { add(to: end, bv, bT, bvRange) }
+                if seg.mine, let k = seg.clip, tvs.indices.contains(k) {
+                    add(to: end, tvs[k].track, tTs[k], tvs[k].track == nil ? nil : tvs[k].range)
+                } else {
+                    add(to: end, bv, bT, bvRange)
+                }
             }
             add(to: total, nil, .identity, nil)
             let vc = AVMutableVideoComposition()
@@ -286,7 +319,7 @@ enum Bounce {
         }
         let vc = picture(p.swaps)
 
-        // Audio: one blend control, both at unity in the middle; 2 ms fades on the take.
+        // Audio: one blend control, both at unity in the middle; 2 ms fades on every clip.
         let (theirs, mine) = Pass.gains(p.blend)
         var params: [AVMutableAudioMixInputParameters] = []
         if let ba {
@@ -294,22 +327,22 @@ enum Bounce {
             pm.setVolume(theirs, at: .zero)
             params.append(pm)
         }
-        if let ta {
-            let pm = AVMutableAudioMixInputParameters(track: ta)
-            if aRange.duration <= fade + fade {
+        for ta in tas {
+            let pm = AVMutableAudioMixInputParameters(track: ta.track)
+            if ta.range.duration <= fade + fade {
                 pm.setVolume(mine, at: .zero)
             } else {
                 pm.setVolumeRamp(fromStartVolume: 0, toEndVolume: mine,
-                                 timeRange: CMTimeRange(start: aRange.start, duration: fade))
+                                 timeRange: CMTimeRange(start: ta.range.start, duration: fade))
                 pm.setVolumeRamp(fromStartVolume: mine, toEndVolume: 0,
-                                 timeRange: CMTimeRange(start: aRange.end - fade, duration: fade))
+                                 timeRange: CMTimeRange(start: ta.range.end - fade, duration: fade))
             }
             params.append(pm)
         }
         let mix = AVMutableAudioMix()
         mix.inputParameters = params
 
-        return Built(composition: comp, videoComposition: vc, audioMix: mix, takeRange: takeRange,
+        return Built(composition: comp, videoComposition: vc, audioMix: mix, takeRanges: tvs.map(\.range),
                      duration: total, baseDuration: baseDur, picture: picture, sources: sources)
     }
 
@@ -377,9 +410,27 @@ enum Bounce {
         ex.audioMix = b.audioMix
         ex.outputURL = url
         ex.outputFileType = .mp4
+        // An export that stops making progress is cancelled, so nothing can sit on "bouncing…" forever.
+        let stalled = Flag()
+        let watchdog = Task {
+            var last: Float = -1
+            var quiet = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                let now = ex.progress
+                if now > last { last = now; quiet = 0 } else { quiet += 1 }
+                if quiet >= 15 {
+                    stalled.done = true
+                    ex.cancelExport()
+                    return
+                }
+            }
+        }
         await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
             ex.exportAsynchronously { c.resume() }
         }
+        watchdog.cancel()
+        if stalled.done { throw NSError(domain: "stalled 15s", code: 0) }
         if ex.status != .completed { throw ex.error ?? PhobrosError.exportFailed }
     }
 
@@ -620,13 +671,16 @@ enum PictureLogic {
         var start: Double
         var end: Double
         var mine: Bool
+        /// Which clip is on screen when `mine`.
+        var clip: Int?
         var id: Double { start }
     }
 
-    static func segments(baseEnd: Double?, takeStart: Double, takeEnd: Double,
+    static func segments(baseEnd: Double?, takes: [(start: Double, end: Double)],
                          total: Double, swaps: [Double]) -> [Seg] {
         guard total > 0 else { return [] }
-        var cuts: Set<Double> = [0, total, takeStart, takeEnd]
+        var cuts: Set<Double> = [0, total]
+        for t in takes { cuts.insert(t.start); cuts.insert(t.end) }
         if let baseEnd { cuts.insert(baseEnd) }
         for s in swaps { cuts.insert(s) }
         let pts = cuts.filter { $0 >= 0 && $0 <= total }.sorted()
@@ -634,13 +688,14 @@ enum PictureLogic {
         for (s, e) in zip(pts, pts.dropFirst()) where e > s {
             let mid = (s + e) / 2
             let hasBase = baseEnd.map { mid < $0 } ?? false
-            let hasTake = mid >= takeStart && mid < takeEnd
+            let k = takes.firstIndex { mid >= $0.start && mid < $0.end }
             let flipped = swaps.filter { $0 <= mid }.count % 2 == 1
-            let mine = (hasBase && hasTake) ? flipped : hasTake
-            if let last = out.last, last.mine == mine {
+            let mine = (hasBase && k != nil) ? flipped : k != nil
+            let clip = mine ? k : nil
+            if let last = out.last, last.mine == mine, last.clip == clip {
                 out[out.count - 1].end = e
             } else {
-                out.append(Seg(start: s, end: e, mine: mine))
+                out.append(Seg(start: s, end: e, mine: mine, clip: clip))
             }
         }
         return out

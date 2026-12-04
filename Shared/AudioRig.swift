@@ -8,12 +8,11 @@ import AVFoundation
 final class AudioRig {
     private let engine = AVAudioEngine()
     private let baseNode = AVAudioPlayerNode()
-    private let takeNode = AVAudioPlayerNode()
     private var baseFile: AVAudioFile?
-    private var takeFile: AVAudioFile?
     private var baseURL: URL?
-    private var takeURL: URL?
-    private var takeOffset: Double = 0
+    /// One player per clip of the pending pass.
+    private var takes: [(node: AVAudioPlayerNode, file: AVAudioFile, offset: Double, url: URL)] = []
+    private var takeVolume: Float = 1
     private var recorder: MicRecorder?
     private let sink = MicSink()
     private var micLive = false
@@ -25,7 +24,6 @@ final class AudioRig {
 
     init() {
         engine.attach(baseNode)
-        engine.attach(takeNode)
         _ = engine.mainMixerNode // creates the mixer and wires it to the output
         observer = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
@@ -50,13 +48,27 @@ final class AudioRig {
         baseFile = open(url, on: baseNode)
     }
 
-    /// `offset` is where take-file second zero sits on the timeline (may be negative).
-    func setTake(_ url: URL?, offset: Double) {
-        takeOffset = offset
-        guard url != takeURL else { return }
-        takeNode.stop()
-        takeURL = url
-        takeFile = open(url, on: takeNode)
+    /// `offset` is where each clip's file second zero sits on the timeline (may be negative).
+    func setTakes(_ list: [(url: URL, offset: Double)]) {
+        if list.map(\.url) == takes.map(\.url) {
+            for i in takes.indices { takes[i].offset = list[i].offset }
+            return
+        }
+        for t in takes {
+            t.node.stop()
+            engine.detach(t.node)
+        }
+        takes = []
+        for item in list {
+            let node = AVAudioPlayerNode()
+            engine.attach(node)
+            guard let f = open(item.url, on: node) else {
+                engine.detach(node)
+                continue
+            }
+            node.volume = takeVolume
+            takes.append((node, f, item.offset, item.url))
+        }
     }
 
     private func open(_ url: URL?, on node: AVAudioPlayerNode) -> AVAudioFile? {
@@ -69,7 +81,8 @@ final class AudioRig {
 
     func setLevels(base: Float, take: Float) {
         baseNode.volume = base
-        takeNode.volume = take
+        takeVolume = take
+        for t in takes { t.node.volume = take }
     }
 
     // MARK: Playback
@@ -81,7 +94,7 @@ final class AudioRig {
         guard start() else { return }
         let when = AVAudioTime(hostTime: host)
         if let f = baseFile { schedule(baseNode, f, fileTime: t, host: host, start: when) }
-        if let f = takeFile { schedule(takeNode, f, fileTime: t - takeOffset, host: host, start: when) }
+        for k in takes { schedule(k.node, k.file, fileTime: t - k.offset, host: host, start: when) }
     }
 
     private func schedule(_ node: AVAudioPlayerNode, _ f: AVAudioFile, fileTime: Double, host: UInt64, start: AVAudioTime) {
@@ -102,7 +115,7 @@ final class AudioRig {
 
     func stopPlayers() {
         baseNode.stop()
-        takeNode.stop()
+        for t in takes { t.node.stop() }
     }
 
     @discardableResult
