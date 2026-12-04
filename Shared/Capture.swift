@@ -1,20 +1,17 @@
 import AVFoundation
 import UIKit
 
-// MARK: - Capture (camera + mic -> .mov, timestamps on the session clock)
+// MARK: - Capture (camera -> picture-only .mov; the mic is recorded by AudioRig on the host clock)
 
 enum PhobrosError: Error { case noCamera, noExporter, exportFailed, emptyTake }
 
-final class TakeCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
-    AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
+final class TakeCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
 
     let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "phobros.capture")
     private let videoOut = AVCaptureVideoDataOutput()
-    private let audioOut = AVCaptureAudioDataOutput()
     private var writer: AVAssetWriter?
     private var vIn: AVAssetWriterInput?
-    private var aIn: AVAssetWriterInput?
     private var recording = false
     private var started = false
     private var firstSample = CMTime.invalid
@@ -33,15 +30,8 @@ final class TakeCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
         }
         let camIn = try AVCaptureDeviceInput(device: cam)
         if session.canAddInput(camIn) { session.addInput(camIn) }
-        if let mic = AVCaptureDevice.default(for: .audio),
-           let micIn = try? AVCaptureDeviceInput(device: mic),
-           session.canAddInput(micIn) {
-            session.addInput(micIn)
-        }
         videoOut.setSampleBufferDelegate(self, queue: queue)
-        audioOut.setSampleBufferDelegate(self, queue: queue)
         if session.canAddOutput(videoOut) { session.addOutput(videoOut) }
-        if session.canAddOutput(audioOut) { session.addOutput(audioOut) }
         if let c = videoOut.connection(with: .video) {
             if c.isVideoRotationAngleSupported(90) { c.videoRotationAngle = 90 }
             if c.isVideoMirroringSupported {
@@ -54,10 +44,10 @@ final class TakeCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
     func startRunning() { queue.async { if !self.session.isRunning { self.session.startRunning() } } }
     func stopRunning() { queue.async { if self.session.isRunning { self.session.stopRunning() } } }
 
-    /// Host time converted to the clock the sample buffers are stamped with.
-    func toSessionClock(_ host: CMTime) -> CMTime {
-        guard let clock = session.synchronizationClock else { return host }
-        return CMSyncConvertTime(host, from: CMClockGetHostTimeClock(), to: clock)
+    /// A sample buffer timestamp converted to the host clock, which is what AudioRig runs on.
+    private func toHostClock(_ t: CMTime) -> CMTime {
+        guard let clock = session.synchronizationClock else { return t }
+        return CMSyncConvertTime(t, from: clock, to: CMClockGetHostTimeClock())
     }
 
     func beginRecording(to url: URL) {
@@ -68,13 +58,9 @@ final class TakeCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
                 ?? [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 1080, AVVideoHeightKey: 1920]
             let v = AVAssetWriterInput(mediaType: .video, outputSettings: vSettings)
             v.expectsMediaDataInRealTime = true
-            let aSettings = self.audioOut.recommendedAudioSettingsForAssetWriter(writingTo: .mov) as? [String: Any]
-            let a = AVAssetWriterInput(mediaType: .audio, outputSettings: aSettings)
-            a.expectsMediaDataInRealTime = true
             if w.canAdd(v) { w.add(v) }
-            if w.canAdd(a) { w.add(a) }
             self.lock.lock()
-            self.writer = w; self.vIn = v; self.aIn = a; self.url = url
+            self.writer = w; self.vIn = v; self.url = url
             self.started = false; self.firstSample = .invalid; self.recording = true
             self.lock.unlock()
         }
@@ -85,19 +71,15 @@ final class TakeCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
         guard recording, let w = writer else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sb)
         if !started {
-            guard output === videoOut else { return } // file starts on a picture
             w.startWriting()
             w.startSession(atSourceTime: pts)
             firstSample = pts
             started = true
         }
-        if output === videoOut {
-            if let v = vIn, v.isReadyForMoreMediaData { v.append(sb) }
-        } else if let a = aIn, a.isReadyForMoreMediaData {
-            a.append(sb)
-        }
+        if let v = vIn, v.isReadyForMoreMediaData { v.append(sb) }
     }
 
+    /// `start` is the host-clock time of the file's first frame.
     struct Result { let url: URL; let start: CMTime }
 
     func finishRecording() async -> Result? {
@@ -105,8 +87,8 @@ final class TakeCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
             queue.async {
                 self.lock.lock()
                 self.recording = false
-                let w = self.writer, url = self.url, start = self.firstSample, ok = self.started
-                self.vIn?.markAsFinished(); self.aIn?.markAsFinished()
+                let w = self.writer, url = self.url, start = self.toHostClock(self.firstSample), ok = self.started
+                self.vIn?.markAsFinished()
                 self.lock.unlock()
                 guard let w, let url, ok else { cont.resume(returning: nil); return }
                 w.finishWriting {

@@ -38,7 +38,12 @@ final class EditorModel: ObservableObject {
     private var scrubbing = false
     private var recordTimer: Timer?
     private var recordPunch = CMTime.zero
-    private var playerStart: CMTime?
+    /// Host-clock time at which `recordPunch` on the base reaches your ears.
+    private var heardStart: CMTime?
+    private var recordToken = 0
+    private var arming = false
+    private let rig = AudioRig()
+    private var baseAudio: [URL: Task<URL?, Never>] = [:]
 
     private var base: Base { history.last ?? .none }
 
@@ -59,11 +64,26 @@ final class EditorModel: ObservableObject {
     var hasResult: Bool { hasPending || history.count > 1 }
 
     init() {
+        // The player only ever shows picture. AudioRig makes all the sound, and the player is
+        // started against the same host clock, so nothing here waits on an audio route.
+        player.isMuted = true
+        player.automaticallyWaitsToMinimizeStalling = false
+        player.sourceClock = CMClockGetHostTimeClock()
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30), queue: .main) { [weak self] t in
             MainActor.assumeIsolated {
                 guard let self, !self.scrubbing else { return }
-                self.playhead = t.seconds
+                self.playhead = max(0, t.seconds)
                 self.isPlaying = self.player.rate != 0
+            }
+        }
+        rig.onReset = { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if self.phase == .recording {
+                    Task { await self.stop() }
+                } else {
+                    self.pauseTransport()
+                }
             }
         }
     }
@@ -71,8 +91,11 @@ final class EditorModel: ObservableObject {
     // MARK: Opening
 
     func open(_ load: @escaping () async -> Base) async {
-        player.pause()
+        pauseTransport()
         player.replaceCurrentItem(with: nil)
+        rig.setBase(nil)
+        rig.setTake(nil, offset: 0)
+        baseAudio = [:]
         Scratch.clear()
         pending = nil
         history = []
@@ -85,22 +108,35 @@ final class EditorModel: ObservableObject {
         let b = await load()
         history = [b]
         if case .none = b { hasBase = false } else { hasBase = true }
-        status = ""
-        phase = .idle
         await showCurrent(at: 0)
         await refreshThumbnails()
+        status = ""
+        phase = .idle
+    }
+
+    /// The current base video's sound as a PCM scratch file (made once per base), nil if it has none.
+    private func baseAudioURL() async -> URL? {
+        guard case .video(let u) = base else { return nil }
+        if let t = baseAudio[u] { return await t.value }
+        let t = Task.detached { await BaseAudio.extract(u) }
+        baseAudio[u] = t
+        return await t.value
     }
 
     private func showCurrent(at t: Double) async {
         if pending != nil { await rebuild(at: t); return }
+        pauseTransport()
         takeSpan = nil
         hasPending = false
+        rig.setTake(nil, offset: 0)
+        rig.setBase(await baseAudioURL())
+        rig.setLevels(base: 1, take: 1)
         switch base {
         case .video(let u):
             still = nil
-            let item = AVPlayerItem(url: u)
-            player.replaceCurrentItem(with: item)
-            duration = (try? await item.asset.load(.duration))?.seconds ?? 0
+            let (picture, seconds) = await Bounce.picture(u)
+            player.replaceCurrentItem(with: AVPlayerItem(asset: picture))
+            duration = seconds
             baseDuration = duration
         case .still(let img):
             still = img
@@ -147,8 +183,7 @@ final class EditorModel: ObservableObject {
 
     func scrub(to s: Double) {
         scrubbing = true
-        player.pause()
-        isPlaying = false
+        pauseTransport()
         playhead = max(0, min(s, duration))
         player.seek(to: CMTime(seconds: playhead, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
     }
@@ -157,16 +192,44 @@ final class EditorModel: ObservableObject {
 
     func togglePlay() {
         if player.rate != 0 {
-            player.pause()
-            isPlaying = false
+            pauseTransport()
             return
         }
-        if duration > 0, playhead >= duration - 0.05 {
-            player.seek(to: .zero)
-            playhead = 0
-        }
-        player.play()
+        var end = duration
+        if let d = player.currentItem?.duration, d.isNumeric { end = min(end, d.seconds) }
+        if end > 0, playhead >= end - 0.05 { playhead = 0 }
+        startPlayback(from: playhead)
+    }
+
+    private func pauseTransport() {
+        player.pause()
+        rig.stopPlayers()
+        isPlaying = false
+    }
+
+    /// Sound and picture both start from one host time: the engine sends timeline second `t`
+    /// out at `host`, it is heard one output latency later, and the picture is pinned to that.
+    @discardableResult
+    private func startPlayback(from t: Double, lead: Double = 0.15, baseOnly: Bool = false) -> CMTime? {
+        guard player.currentItem != nil else { return nil }
+        let host = mach_absolute_time() + AVAudioTime.hostTime(forSeconds: lead)
+        rig.play(from: t, atHost: host, baseOnly: baseOnly)
+        let heard = CMClockMakeHostTimeFromSystemUnits(host)
+            + CMTime(seconds: rig.outputLatency, preferredTimescale: 1_000_000_000)
+        player.setRate(1, time: CMTime(seconds: t, preferredTimescale: 48_000), atHostTime: heard)
         isPlaying = true
+        return heard
+    }
+
+    /// The blend slider, live: just two gains on the running mix. The bounce reads the same number.
+    func applyBlend() {
+        guard pending != nil else {
+            rig.setLevels(base: 1, take: 1)
+            return
+        }
+        pending?.blend = blend
+        let g = Pass.gains(blend)
+        rig.setLevels(base: g.theirs, take: g.mine)
     }
 
     // MARK: Camera + audio
@@ -174,8 +237,15 @@ final class EditorModel: ObservableObject {
     private func configureAudioSession() {
         let s = AVAudioSession.sharedInstance()
         do {
-            try s.setCategory(.playAndRecord, mode: .videoRecording, options: [.allowBluetoothA2DP, .defaultToSpeaker])
+            // A2DP only (no HFP), so Bluetooth headphones are never the microphone and stay in
+            // their full-quality playback mode. The phone's own mic records unless a USB input is there.
+            try s.setCategory(.playAndRecord, mode: .default, options: [.allowBluetoothA2DP, .defaultToSpeaker])
             try s.setActive(true)
+            if let inputs = s.availableInputs, !inputs.contains(where: { $0.portType == .usbAudio }),
+               let mic = inputs.first(where: { $0.portType == .builtInMic }),
+               s.preferredInput?.uid != mic.uid {
+                try s.setPreferredInput(mic)
+            }
         } catch {
             status = "audio: \(error.localizedDescription)"
         }
@@ -200,6 +270,7 @@ final class EditorModel: ObservableObject {
     }
 
     func stopCamera() {
+        pauseTransport()
         if captureReady { capture.stopRunning() }
     }
 
@@ -208,36 +279,48 @@ final class EditorModel: ObservableObject {
     // MARK: Recording
 
     func record() async {
-        guard phase == .idle else { return }
+        guard phase == .idle, !arming else { return }
+        arming = true
+        defer { arming = false }
         if !captureReady {
             await startCamera()
             guard captureReady else { return }
         }
         if pending != nil { await commit() }
+        guard phase == .idle else { return }
+        pauseTransport()
         configureAudioSession()
 
         var punchAt = playhead
-        if case .video = base {} else { punchAt = 0 }
+        var playBase = false
+        if case .video = base { playBase = punchAt < duration - 0.05 } else { punchAt = 0 }
         recordPunch = CMTime(seconds: punchAt, preferredTimescale: 48_000)
-        let url = Scratch.file("take-\(UUID().uuidString).mov")
-        capture.beginRecording(to: url)
+        rig.setLevels(base: 1, take: 1)
+        let id = UUID().uuidString
+        capture.beginRecording(to: Scratch.file("take-\(id).mov"))
+        rig.beginCapture(to: Scratch.file("take-\(id).caf"))
         phase = .recording
         recordingFrom = punchAt
         recordingElapsed = 0
-        playerStart = nil
+        heardStart = nil
+        recordToken += 1
+        let token = recordToken
 
         var waited = 0
         while !capture.hasStarted && waited < 300 {
             try? await Task.sleep(nanoseconds: 10_000_000)
             waited += 1
         }
-        if case .video = base, punchAt < duration - 0.05 {
-            player.automaticallyWaitsToMinimizeStalling = false
+        if playBase {
             _ = await player.seek(to: recordPunch, toleranceBefore: .zero, toleranceAfter: .zero)
-            _ = await player.preroll(atRate: 1)
-            let host = CMClockGetTime(CMClockGetHostTimeClock()) + CMTime(seconds: 0.2, preferredTimescale: 1_000_000_000)
-            player.setRate(1, time: recordPunch, atHostTime: host)
-            playerStart = capture.toSessionClock(host)
+            if player.status == .readyToPlay, player.currentItem?.status == .readyToPlay {
+                _ = await player.preroll(atRate: 1)
+            }
+        }
+        // Stop may have been pressed while we were getting ready.
+        guard token == recordToken, phase == .recording else { return }
+        if playBase {
+            heardStart = startPlayback(from: punchAt, lead: 0.25, baseOnly: true)
         }
         let began = Date()
         recordTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
@@ -249,32 +332,35 @@ final class EditorModel: ObservableObject {
 
     func stop() async {
         guard phase == .recording else { return }
+        recordToken += 1
         recordTimer?.invalidate()
         recordTimer = nil
-        player.pause()
+        pauseTransport()
         phase = .working
+        let mic = rig.endCapture()
         guard let r = await capture.finishRecording() else {
             status = "recording failed"
             recordingFrom = nil
             phase = .idle
             return
         }
-        var punch = recordPunch
-        if let ps = playerStart {
-            // You play to what you hear, which arrives outputLatency after playback starts.
-            let outLat = CMTime(seconds: AVAudioSession.sharedInstance().outputLatency, preferredTimescale: 1_000_000)
-            punch = recordPunch + (r.start - ps - outLat)
-        }
-        pending = Pass(base: base, takeURL: r.url, punch: punch, pictureMine: pictureMine, blend: blend)
+        // Everything below is on the host clock. `anchor` is the instant base time `recordPunch`
+        // was heard; the picture and the sound each land wherever their own first sample fell
+        // relative to it. With no base playing, the take's first frame is the anchor.
+        let anchor = heardStart ?? r.start
+        let punch = recordPunch + (r.start - anchor)
+        var audioPunch = punch
+        if let mic { audioPunch = recordPunch + (mic.start - anchor) }
+        pending = Pass(base: base, takeURL: r.url, takeAudioURL: mic?.url, punch: punch,
+                       audioPunch: audioPunch, pictureMine: pictureMine, blend: blend)
         recordingFrom = nil
         recordingElapsed = 0
         phase = .idle
         await rebuild(at: max(0, recordPunch.seconds - 1))
-        player.play()
-        isPlaying = true
+        if pending != nil, phase == .idle { startPlayback(from: playhead) }
     }
 
-    /// Re-renders the live preview of the pending take (after picture or blend changes).
+    /// Re-renders the picture of the pending take (after a picture change). Blend never needs this.
     func rebuild(at t: Double? = nil) async {
         guard var p = pending else { return }
         p.pictureMine = pictureMine
@@ -282,18 +368,22 @@ final class EditorModel: ObservableObject {
         pending = p
         let when = t ?? playhead
         let wasPlaying = player.rate != 0
+        pauseTransport()
         do {
-            let b = try await Bounce.build(p)
+            let b = try await Bounce.build(p, audio: false)
+            let sound = await baseAudioURL()
             let item = AVPlayerItem(asset: b.composition)
             item.videoComposition = b.videoComposition
-            item.audioMix = b.audioMix
             player.replaceCurrentItem(with: item)
+            rig.setBase(sound)
+            rig.setTake(p.takeAudioURL, offset: p.audioPunch.seconds)
+            applyBlend()
             still = nil
             duration = b.duration.seconds
             takeSpan = b.takeRange.start.seconds...b.takeRange.end.seconds
             hasPending = true
             await seek(when)
-            if wasPlaying { player.play() }
+            if wasPlaying { startPlayback(from: playhead) }
         } catch {
             status = "mix error: \(error.localizedDescription)"
         }
@@ -303,6 +393,7 @@ final class EditorModel: ObservableObject {
     /// Flattens the pending take into a new base video (scratch only).
     func commit() async {
         guard let p = pending else { return }
+        pauseTransport()
         let t = playhead
         phase = .working
         status = "bouncing…"
@@ -324,8 +415,7 @@ final class EditorModel: ObservableObject {
 
     func undo() async {
         guard phase == .idle else { return }
-        player.pause()
-        isPlaying = false
+        pauseTransport()
         if pending != nil {
             pending = nil
         } else if history.count > 1 {
@@ -333,8 +423,10 @@ final class EditorModel: ObservableObject {
         } else {
             return
         }
+        phase = .working
         await showCurrent(at: 0)
         await refreshThumbnails()
+        phase = .idle
     }
 
     private func updateUndo() {
@@ -574,9 +666,8 @@ struct EditorView: View {
                 .onChange(of: model.pictureMine) { _, _ in Task { await model.rebuild() } }
                 HStack {
                     Text("Theirs").font(.caption)
-                    Slider(value: $model.blend, in: 0...1, onEditingChanged: { editing in
-                        if !editing { Task { await model.rebuild() } }
-                    })
+                    Slider(value: $model.blend, in: 0...1)
+                        .onChange(of: model.blend) { _, _ in model.applyBlend() }
                     Text("Mine").font(.caption)
                 }
             }

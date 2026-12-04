@@ -1,0 +1,337 @@
+import AVFoundation
+
+// MARK: - AudioRig (everything you hear and everything the mic records, on one clock)
+
+/// One AVAudioEngine plays the base and the take and records the mic. Every start is scheduled
+/// at a host time and every mic buffer arrives stamped with one, so where a take belongs is
+/// arithmetic on a single clock plus the route's reported latencies. AVPlayer only shows picture.
+final class AudioRig {
+    private let engine = AVAudioEngine()
+    private let baseNode = AVAudioPlayerNode()
+    private let takeNode = AVAudioPlayerNode()
+    private var baseFile: AVAudioFile?
+    private var takeFile: AVAudioFile?
+    private var baseURL: URL?
+    private var takeURL: URL?
+    private var takeOffset: Double = 0
+    private var recorder: MicRecorder?
+    private var captureInLatency: Double = 0
+    private var observer: NSObjectProtocol?
+
+    /// Called on the main queue when the route changed under us and the engine stopped.
+    var onReset: (() -> Void)?
+
+    init() {
+        engine.attach(baseNode)
+        engine.attach(takeNode)
+        _ = engine.mainMixerNode // creates the mixer and wires it to the output
+        observer = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
+        ) { [weak self] _ in
+            self?.onReset?()
+        }
+    }
+
+    deinit {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+    }
+
+    /// Seconds between a sample leaving the engine and being heard on the current route.
+    var outputLatency: Double { AVAudioSession.sharedInstance().outputLatency }
+
+    // MARK: Sources
+
+    func setBase(_ url: URL?) {
+        guard url != baseURL else { return }
+        baseNode.stop()
+        baseURL = url
+        baseFile = open(url, on: baseNode)
+    }
+
+    /// `offset` is where take-file second zero sits on the timeline (may be negative).
+    func setTake(_ url: URL?, offset: Double) {
+        takeOffset = offset
+        guard url != takeURL else { return }
+        takeNode.stop()
+        takeURL = url
+        takeFile = open(url, on: takeNode)
+    }
+
+    private func open(_ url: URL?, on node: AVAudioPlayerNode) -> AVAudioFile? {
+        guard let url, let f = try? AVAudioFile(forReading: url) else { return nil }
+        let fmt = f.processingFormat
+        guard f.length > 0, fmt.channelCount > 0, fmt.sampleRate > 0 else { return nil }
+        engine.connect(node, to: engine.mainMixerNode, format: fmt)
+        return f
+    }
+
+    func setLevels(base: Float, take: Float) {
+        baseNode.volume = base
+        takeNode.volume = take
+    }
+
+    // MARK: Playback
+
+    /// Starts playback so timeline second `t` leaves the engine at `host`
+    /// (and is heard `outputLatency` after that).
+    func play(from t: Double, atHost host: UInt64, baseOnly: Bool = false) {
+        stopPlayers()
+        guard start() else { return }
+        let when = AVAudioTime(hostTime: host)
+        if let f = baseFile { schedule(baseNode, f, fileTime: t, host: host, start: when) }
+        if !baseOnly, let f = takeFile { schedule(takeNode, f, fileTime: t - takeOffset, host: host, start: when) }
+    }
+
+    private func schedule(_ node: AVAudioPlayerNode, _ f: AVAudioFile, fileTime: Double, host: UInt64, start: AVAudioTime) {
+        let rate = f.processingFormat.sampleRate
+        var first = AVAudioFramePosition((fileTime * rate).rounded())
+        var later: AVAudioTime?
+        if first < 0 {
+            // The file begins later on the timeline: its first sample goes out that much after `host`.
+            later = AVAudioTime(hostTime: host + AVAudioTime.hostTime(forSeconds: -fileTime))
+            first = 0
+        }
+        let left = f.length - first
+        guard left > 0 else { return }
+        let count = AVAudioFrameCount(min(left, AVAudioFramePosition(UInt32.max)))
+        node.scheduleSegment(f, startingFrame: first, frameCount: count, at: later, completionHandler: nil)
+        node.play(at: start)
+    }
+
+    func stopPlayers() {
+        baseNode.stop()
+        takeNode.stop()
+    }
+
+    @discardableResult
+    private func start() -> Bool {
+        if engine.isRunning { return true }
+        // After a route change the mixer may still be wired for the old hardware format.
+        let hw = engine.outputNode.outputFormat(forBus: 0)
+        if hw.sampleRate > 0, hw.channelCount > 0 {
+            engine.connect(engine.mainMixerNode, to: engine.outputNode, format: hw)
+        }
+        engine.prepare()
+        do {
+            try engine.start()
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    // MARK: Mic
+
+    /// Starts writing the mic to `url`. The engine is restarted so the tap sees the current route.
+    @discardableResult
+    func beginCapture(to url: URL) -> Bool {
+        stopPlayers()
+        engine.stop()
+        let input = engine.inputNode
+        input.removeTap(onBus: 0)
+        recorder = nil
+        let fmt = input.outputFormat(forBus: 0)
+        guard fmt.sampleRate > 0, fmt.channelCount > 0 else {
+            start()
+            return false
+        }
+        let rec = MicRecorder(url: url)
+        rec.install(on: input)
+        recorder = rec
+        let ok = start()
+        captureInLatency = AVAudioSession.sharedInstance().inputLatency
+        return ok
+    }
+
+    /// `start` is the host-clock time the first sample in the file hit the microphone.
+    struct MicTake { let url: URL; let start: CMTime }
+
+    func endCapture() -> MicTake? {
+        guard let rec = recorder else { return nil }
+        engine.inputNode.removeTap(onBus: 0)
+        recorder = nil
+        guard let host = rec.finish() else { return nil }
+        let start = CMClockMakeHostTimeFromSystemUnits(host)
+            - CMTime(seconds: captureInLatency, preferredTimescale: 1_000_000_000)
+        return MicTake(url: rec.url, start: start)
+    }
+}
+
+// MARK: - MicRecorder
+
+/// Lives off the main actor so the tap block runs freely on the audio thread.
+/// Writes what the mic hears, with a 2 ms fade in and out baked into the file.
+final class MicRecorder: @unchecked Sendable {
+    let url: URL
+    private let lock = NSLock()
+    private var file: AVAudioFile?
+    private var held: AVAudioPCMBuffer?
+    private var firstHost: UInt64?
+    private var closed = false
+
+    init(url: URL) {
+        self.url = url
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    func install(on node: AVAudioInputNode) {
+        node.installTap(onBus: 0, bufferSize: 2048, format: nil) { [self] buf, when in
+            append(buf, when)
+        }
+    }
+
+    private func append(_ buf: AVAudioPCMBuffer, _ when: AVAudioTime) {
+        lock.lock(); defer { lock.unlock() }
+        guard !closed, buf.frameLength > 0, let copy = Self.copy(buf) else { return }
+        if file == nil {
+            let fmt = buf.format
+            let settings: [String: Any] = [
+                AVFormatIDKey: kAudioFormatLinearPCM,
+                AVSampleRateKey: fmt.sampleRate,
+                AVNumberOfChannelsKey: Int(fmt.channelCount),
+                AVLinearPCMBitDepthKey: 32,
+                AVLinearPCMIsFloatKey: true,
+                AVLinearPCMIsBigEndianKey: false,
+            ]
+            guard let f = try? AVAudioFile(forWriting: url, settings: settings,
+                                           commonFormat: fmt.commonFormat, interleaved: fmt.isInterleaved) else {
+                closed = true
+                return
+            }
+            file = f
+            if when.isHostTimeValid {
+                firstHost = when.hostTime
+            } else {
+                let span = AVAudioTime.hostTime(forSeconds: Double(buf.frameLength) / fmt.sampleRate)
+                let now = mach_absolute_time()
+                firstHost = now > span ? now - span : now
+            }
+            Self.fade(copy, fadeIn: true)
+        }
+        // One buffer is held back so the last one can be faded out when recording stops.
+        if let h = held { try? file?.write(from: h) }
+        held = copy
+    }
+
+    /// Closes the file. Returns the host time of its first sample, or nil if nothing was recorded.
+    func finish() -> UInt64? {
+        lock.lock(); defer { lock.unlock() }
+        closed = true
+        if let h = held {
+            Self.fade(h, fadeIn: false)
+            try? file?.write(from: h)
+        }
+        held = nil
+        let frames = file?.length ?? 0
+        file = nil
+        guard frames > 0 else { return nil }
+        return firstHost
+    }
+
+    private static func copy(_ b: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        guard let c = AVAudioPCMBuffer(pcmFormat: b.format, frameCapacity: b.frameLength) else { return nil }
+        c.frameLength = b.frameLength
+        let src = UnsafeMutableAudioBufferListPointer(b.mutableAudioBufferList)
+        let dst = UnsafeMutableAudioBufferListPointer(c.mutableAudioBufferList)
+        for i in 0..<min(src.count, dst.count) {
+            guard let s = src[i].mData, let d = dst[i].mData else { continue }
+            memcpy(d, s, Int(min(src[i].mDataByteSize, dst[i].mDataByteSize)))
+        }
+        return c
+    }
+
+    private static func fade(_ b: AVAudioPCMBuffer, fadeIn: Bool) {
+        guard !b.format.isInterleaved, let data = b.floatChannelData else { return }
+        let total = Int(b.frameLength)
+        let n = min(total, max(1, Int(b.format.sampleRate * Bounce.fade.seconds)))
+        for c in 0..<Int(b.format.channelCount) {
+            let p = data[c]
+            for i in 0..<n {
+                let g = Float(i) / Float(n)
+                if fadeIn { p[i] *= g } else { p[total - 1 - i] *= g }
+            }
+        }
+    }
+}
+
+// MARK: - BaseAudio
+
+/// The base video's sound as a plain PCM file the engine can start at an exact sample.
+enum BaseAudio {
+    static let rate = 48_000.0
+
+    static func extract(_ src: URL) async -> URL? {
+        let asset = AVURLAsset(url: src)
+        guard let tracks = try? await asset.loadTracks(withMediaType: .audio), !tracks.isEmpty,
+              let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 2, interleaved: true),
+              let reader = try? AVAssetReader(asset: asset) else { return nil }
+        let pcm: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: rate,
+            AVNumberOfChannelsKey: 2,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false,
+        ]
+        let out = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: pcm)
+        guard reader.canAdd(out) else { return nil }
+        reader.add(out)
+
+        let url = Scratch.file("aud-\(UUID().uuidString).caf")
+        let fileSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: rate,
+            AVNumberOfChannelsKey: 2,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false,
+        ]
+        guard let file = try? AVAudioFile(forWriting: url, settings: fileSettings,
+                                          commonFormat: .pcmFormatFloat32, interleaved: true),
+              reader.startReading() else { return nil }
+
+        // File frame n is asset time n / rate, whatever the track's own start time is.
+        var written: Int64 = 0
+        while let sb = out.copyNextSampleBuffer() {
+            let n = CMSampleBufferGetNumSamples(sb)
+            guard n > 0 else { continue }
+            var skip = 0
+            let pts = CMSampleBufferGetPresentationTimeStamp(sb)
+            if pts.isNumeric {
+                let want = Int64((pts.seconds * rate).rounded())
+                if want - written > 1 {
+                    guard silence(want - written, into: file, fmt) else { return nil }
+                    written = want
+                } else if written == 0, want < 0 {
+                    skip = Int(min(Int64(n), -want))
+                }
+            }
+            let keep = n - skip
+            guard keep > 0 else { continue }
+            guard let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(keep)) else { return nil }
+            buf.frameLength = AVAudioFrameCount(keep)
+            guard CMSampleBufferCopyPCMDataIntoAudioBufferList(sb, at: Int32(skip), frameCount: Int32(keep),
+                                                               into: buf.mutableAudioBufferList) == noErr,
+                  (try? file.write(from: buf)) != nil else { return nil }
+            written += Int64(keep)
+        }
+        return reader.status == .completed && written > 0 ? url : nil
+    }
+
+    private static func silence(_ frames: Int64, into file: AVAudioFile, _ fmt: AVAudioFormat) -> Bool {
+        var left = frames
+        while left > 0 {
+            let n = AVAudioFrameCount(min(left, 48_000))
+            guard let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: n) else { return false }
+            buf.frameLength = n
+            let list = UnsafeMutableAudioBufferListPointer(buf.mutableAudioBufferList)
+            for b in list {
+                if let d = b.mData { memset(d, 0, Int(b.mDataByteSize)) }
+            }
+            guard (try? file.write(from: buf)) != nil else { return false }
+            left -= Int64(n)
+        }
+        return true
+    }
+}

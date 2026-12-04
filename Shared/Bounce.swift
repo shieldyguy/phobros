@@ -28,12 +28,21 @@ enum Base {
 /// One overdub: a take laid onto a base, not yet flattened.
 struct Pass {
     let base: Base
+    /// Picture only. The sound is its own file because it's recorded on its own clock path.
     let takeURL: URL
+    let takeAudioURL: URL?
     /// Where take-time zero lands on the base timeline (may be negative; the head gets trimmed).
     let punch: CMTime
+    /// The same for the take's audio file.
+    let audioPunch: CMTime
     var pictureMine: Bool
     /// 0 = all theirs, 1 = all mine, 0.5 = both at full level.
     var blend: Double
+
+    /// The one blend law, shared by the live mix and the bounce.
+    static func gains(_ blend: Double) -> (theirs: Float, mine: Float) {
+        (Float(min(1, 2 * (1 - blend))), Float(min(1, 2 * blend)))
+    }
 }
 
 enum Bounce {
@@ -47,7 +56,8 @@ enum Bounce {
 
     static let fade = CMTime(value: 2, timescale: 1000) // 2 ms in and out on every take
 
-    static func build(_ p: Pass) async throws -> Built {
+    /// `audio: false` gives a picture-only composition for the preview player (AudioRig plays the sound).
+    static func build(_ p: Pass, audio: Bool = true) async throws -> Built {
         let comp = AVMutableComposition()
         let take = AVURLAsset(url: p.takeURL)
         let takeDur = try await take.load(.duration)
@@ -57,11 +67,25 @@ enum Bounce {
         let takeLen = takeDur - from
         guard takeLen > .zero else { throw PhobrosError.emptyTake }
 
+        var aFrom = CMTime.zero
+        var aAt = p.audioPunch
+        var aLen = CMTime.zero
+        var aSrc: AVAssetTrack?
+        if let u = p.takeAudioURL {
+            let sound = AVURLAsset(url: u)
+            let d = try await sound.load(.duration)
+            if aAt < .zero { aFrom = .zero - aAt; aAt = .zero }
+            aLen = d - aFrom
+            if aLen > .zero { aSrc = try await sound.loadTracks(withMediaType: .audio).first }
+        }
+        if aSrc == nil { aLen = .zero }
+        let aEnd = aAt + aLen
+
         let baseURL: URL?
         switch p.base {
         case .none: baseURL = nil
         case .video(let u): baseURL = u
-        case .still(let img): baseURL = try await StillVideo.make(img, duration: at + takeLen)
+        case .still(let img): baseURL = try await StillVideo.make(img, duration: CMTimeMaximum(at + takeLen, aEnd))
         }
 
         var baseDur = CMTime.zero
@@ -77,7 +101,7 @@ enum Bounce {
                 try bv?.insertTimeRange(r, of: t, at: .zero)
                 bSrc = t
             }
-            if let t = try await base.loadTracks(withMediaType: .audio).first {
+            if audio, let t = try await base.loadTracks(withMediaType: .audio).first {
                 ba = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
                 try ba?.insertTimeRange(r, of: t, at: .zero)
             }
@@ -93,11 +117,11 @@ enum Bounce {
             try tv?.insertTimeRange(src, of: t, at: at)
             tSrc = t
         }
-        if let t = try await take.loadTracks(withMediaType: .audio).first {
+        if audio, let t = aSrc {
             ta = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
-            try ta?.insertTimeRange(src, of: t, at: at)
+            try ta?.insertTimeRange(CMTimeRange(start: aFrom, duration: aLen), of: t, at: aAt)
         }
-        let total = CMTimeMaximum(baseDur, takeRange.end)
+        let total = CMTimeMaximum(baseDur, CMTimeMaximum(takeRange.end, aEnd))
 
         // Picture: one at a time. "Mine/theirs" decides the overlap; elsewhere it's whoever exists.
         let pictureSrc = (p.pictureMine || bSrc == nil) ? tSrc : bSrc
@@ -143,8 +167,7 @@ enum Bounce {
         vc.instructions = instructions
 
         // Audio: one blend control, both at unity in the middle; 2 ms fades on the take.
-        let theirs = Float(min(1, 2 * (1 - p.blend)))
-        let mine = Float(min(1, 2 * p.blend))
+        let (theirs, mine) = Pass.gains(p.blend)
         var params: [AVMutableAudioMixInputParameters] = []
         if let ba {
             let pm = AVMutableAudioMixInputParameters(track: ba)
@@ -153,9 +176,13 @@ enum Bounce {
         }
         if let ta {
             let pm = AVMutableAudioMixInputParameters(track: ta)
-            pm.setVolumeRamp(fromStartVolume: 0, toEndVolume: mine, timeRange: CMTimeRange(start: at, duration: fade))
-            pm.setVolumeRamp(fromStartVolume: mine, toEndVolume: 0,
-                             timeRange: CMTimeRange(start: takeRange.end - fade, duration: fade))
+            if aLen <= fade + fade {
+                pm.setVolume(mine, at: .zero)
+            } else {
+                pm.setVolumeRamp(fromStartVolume: 0, toEndVolume: mine, timeRange: CMTimeRange(start: aAt, duration: fade))
+                pm.setVolumeRamp(fromStartVolume: mine, toEndVolume: 0,
+                                 timeRange: CMTimeRange(start: aEnd - fade, duration: fade))
+            }
             params.append(pm)
         }
         let mix = AVMutableAudioMix()
@@ -177,6 +204,24 @@ enum Bounce {
             ex.exportAsynchronously { c.resume() }
         }
         if ex.status != .completed { throw ex.error ?? PhobrosError.exportFailed }
+    }
+
+    /// A base video as a picture-only asset for the player (AudioRig plays its sound), plus the full duration.
+    static func picture(_ url: URL) async -> (AVAsset, Double) {
+        let asset = AVURLAsset(url: url)
+        let dur = (try? await asset.load(.duration)) ?? .zero
+        let seconds = dur.isNumeric ? dur.seconds : 0
+        guard let t = try? await asset.loadTracks(withMediaType: .video).first,
+              let pref = try? await t.load(.preferredTransform) else {
+            return (asset, seconds)
+        }
+        let comp = AVMutableComposition()
+        guard let v = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid),
+              (try? v.insertTimeRange(CMTimeRange(start: .zero, duration: dur), of: t, at: .zero)) != nil else {
+            return (asset, seconds)
+        }
+        v.preferredTransform = pref
+        return (comp, seconds)
     }
 
     private static func orientedSize(_ track: AVAssetTrack) async throws -> CGSize {
