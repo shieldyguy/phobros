@@ -56,9 +56,15 @@ struct LibraryView: View {
             .safeAreaInset(edge: .bottom) {
                 if editor.canUndo && !editing {
                     Button { editing = true } label: {
-                        Label("Back to your take", systemImage: "waveform").frame(maxWidth: .infinity)
+                        Label("Resume", systemImage: "waveform")
+                            .font(Theme.font(17, bold: true))
+                            .foregroundStyle(Theme.now)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 14)
+                            .background(Theme.sand, in: RoundedRectangle(cornerRadius: 14))
+                            .overlay(RoundedRectangle(cornerRadius: 14).stroke(Theme.now.opacity(0.5), lineWidth: 1))
                     }
-                    .buttonStyle(.borderedProminent).controlSize(.large)
+                    .buttonStyle(.plain)
                     .padding(.horizontal).padding(.bottom, 6)
                 }
             }

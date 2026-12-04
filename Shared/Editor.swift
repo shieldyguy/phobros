@@ -75,6 +75,16 @@ final class EditorModel: ObservableObject {
 
     var hasResult: Bool { hasPending || history.count > 1 }
 
+    /// A photo (or nothing) has no length of its own: the take sets it.
+    var takeSetsLength: Bool {
+        if case .video = base { return false }
+        return true
+    }
+
+    func refreshRoute() {
+        speakerWarning = AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .builtInSpeaker }
+    }
+
     /// The picture lane under the filmstrip: same rule the bounce uses.
     var pictureSegments: [PictureLogic.Seg] {
         let span: ClosedRange<Double>? = takeSpan ?? recordingFrom.map { $0...($0 + recordingElapsed) }
@@ -746,7 +756,10 @@ struct Filmstrip: View {
         GeometryReader { geo in
             let w = geo.size.width
             let total = model.displayDuration
-            let pps = w * zoom / CGFloat(total)
+            // Recording onto a photo: the timeline has no end yet, so it rolls at a steady
+            // 10 seconds per screen instead of rescaling to fit.
+            let rolling = model.phase == .recording && model.takeSetsLength
+            let pps = rolling ? w / 10 : w * zoom / CGFloat(total)
             let head = model.recordingFrom.map { $0 + model.recordingElapsed } ?? model.playhead
             let x0 = w / 2 - CGFloat(head) * pps
             let baseW = CGFloat(total) * pps * CGFloat(model.baseFraction)
@@ -811,8 +824,20 @@ struct Filmstrip: View {
                 }
                 .onEnded { _ in pinchStart = nil })
             .simultaneousGesture(TapGesture().onEnded { model.selectedSwap = nil })
+            .overlay(alignment: .topTrailing) {
+                Text(Self.clock(head) + (model.phase == .recording ? "" : " / " + Self.clock(model.duration)))
+                    .font(Theme.font(12))
+                    .monospacedDigit()
+                    .foregroundStyle(model.phase == .recording ? Theme.now : Theme.muted)
+                    .allowsHitTesting(false)
+            }
         }
         .frame(height: 90)
+    }
+
+    private static func clock(_ t: Double) -> String {
+        let s = max(0, t)
+        return String(format: "%d:%02d.%d", Int(s) / 60, Int(s) % 60, Int(s * 10) % 10)
     }
 
     private func marker(_ i: Int, x: CGFloat, pps: CGFloat) -> some View {
@@ -901,7 +926,7 @@ struct EditorView: View {
             }
             transport
             if model.speakerWarning && model.hasBase {
-                Label("Headphones in, or the mic hears the original too.", systemImage: "headphones")
+                Label("Headphones plz", systemImage: "headphones")
                     .font(Theme.font(13)).foregroundStyle(Theme.now)
             }
             if !model.status.isEmpty {
@@ -912,6 +937,8 @@ struct EditorView: View {
         .padding(.bottom, 8)
         .background(Theme.sand.ignoresSafeArea())
         .task { await model.startCamera() }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
+            .receive(on: DispatchQueue.main)) { _ in model.refreshRoute() }
         .onDisappear { model.stopCamera() }
         .sheet(item: $share) { item in ShareSheet(items: [item.url]) }
     }
@@ -1063,9 +1090,15 @@ struct ExtensionHome: View {
             Text("Play along with it. Send it back.").foregroundStyle(Theme.muted)
             if model.canUndo {
                 Button { editing = true } label: {
-                    Label("Back to your take", systemImage: "waveform").frame(maxWidth: .infinity)
+                    Label("Resume", systemImage: "waveform")
+                        .font(Theme.font(17, bold: true))
+                        .foregroundStyle(Theme.now)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 14)
+                        .background(Theme.sand, in: RoundedRectangle(cornerRadius: 14))
+                        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Theme.now.opacity(0.5), lineWidth: 1))
                 }
-                .buttonStyle(.borderedProminent).controlSize(.large)
+                .buttonStyle(.plain)
             }
             if hasClip {
                 Button { request { await Loader.clipboard() } } label: {
