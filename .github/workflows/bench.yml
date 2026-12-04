@@ -1,0 +1,51 @@
+name: Bench (temporary)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  bench:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [none, instep, setup]
+        sample: [1, 2, 3]
+    env:
+      VARIANT: ${{ matrix.variant }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup
+        run: |
+          XC=$(ls -d /Applications/Xcode_*.app | grep -vi beta | sort -V | tail -1)
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$XC/Contents/Developer"
+          sysctl -n hw.ncpu hw.memsize machdep.cpu.brand_string
+          cat > "$RUNNER_TEMP/warm.sh" <<'W'
+          (
+            mkdir -p "$RUNNER_TEMP/warm" && cd "$RUNNER_TEMP/warm"
+            [ "$1" = setup ] && xcodebuild -version &
+            xcrun actool "$GITHUB_WORKSPACE/App/Assets.xcassets" --compile . --platform iphoneos \
+              --minimum-deployment-target 17.0 --app-icon AppIcon --output-partial-info-plist warm.plist &
+            cat "$GITHUB_WORKSPACE"/{App,Shared,Messages}/*.swift | grep -E '^import [A-Za-z]+$' | sort -u > warm.swift
+            xcrun --sdk iphoneos swiftc -target arm64-apple-ios17.0 -O -wmo -c warm.swift -o warm.o &
+            wait
+          ) >/dev/null 2>&1 </dev/null &
+          W
+          [ "$VARIANT" = setup ] && source "$RUNNER_TEMP/warm.sh" setup
+          curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" https://github.com/yonaskolb/XcodeGen/releases/download/2.49.0/xcodegen.zip
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          "$RUNNER_TEMP/xcodegen/bin/xcodegen" generate
+      - name: Pause like the cert step
+        run: sleep 1
+      - name: Archive
+        run: |
+          set -o pipefail
+          [ "$VARIANT" = instep ] && source "$RUNNER_TEMP/warm.sh" instep
+          log="$RUNNER_TEMP/a.log"
+          xcodebuild -project Phobros.xcodeproj -scheme Phobros -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/P.xcarchive" archive \
+            CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO 2>&1 | perl -pe 'BEGIN{$t=time} printf "[%3d] ", time-$t' > "$log"
+          grep -E '^\[ *[0-9]+\] (SwiftDriver |SwiftCompile|Ld |CompileAssetCatalogVariant|\*\* )' "$log" | cut -c1-60
+          echo "RESULT $VARIANT $(grep -E 'CompileAssetCatalogVariant' "$log" | head -1 | cut -c1-5) $(grep -E 'SwiftDriver ' "$log" | head -1 | cut -c1-5) $(grep 'ARCHIVE SUCCEEDED' "$log" | cut -c1-5)"
