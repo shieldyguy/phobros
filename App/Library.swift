@@ -24,7 +24,7 @@ struct LibraryView: View {
                             .overlay(alignment: .bottomTrailing) {
                                 if a.mediaType == .video {
                                     Text(AssetThumb.format(a.duration))
-                                        .font(.system(size: 12, weight: .semibold))
+                                        .font(Theme.font(12, bold: true))
                                         .monospacedDigit()
                                         .foregroundStyle(.white)
                                         .shadow(color: .black.opacity(0.6), radius: 2, y: 0.5)
@@ -33,7 +33,7 @@ struct LibraryView: View {
                             }
                             .overlay(alignment: .topTrailing) {
                                 if a.localIdentifier == current && editor.canUndo {
-                                    Circle().fill(.red).frame(width: 9, height: 9).padding(6)
+                                    Circle().fill(Theme.now).frame(width: 9, height: 9).padding(6)
                                 }
                             }
                             .clipped()
@@ -42,6 +42,7 @@ struct LibraryView: View {
                     }
                 }
             }
+            .background(Theme.sand)
             .navigationTitle("Phobros")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -131,7 +132,7 @@ struct AssetThumb: View {
             if let image {
                 Image(uiImage: image).resizable().scaledToFill()
             } else {
-                Color.gray.opacity(0.2)
+                Theme.dune
             }
         }
         .task(id: asset.localIdentifier) {

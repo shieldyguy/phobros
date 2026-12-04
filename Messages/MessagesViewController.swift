@@ -7,9 +7,10 @@ class MessagesViewController: MSMessagesAppViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        Theme.applyAppearance()
         let root = ExtensionHome(model: model, onSend: { [weak self] url in
             self?.send(url)
-        })
+        }).phobrosStyle()
         let host = UIHostingController(rootView: root)
         addChild(host)
         host.view.translatesAutoresizingMaskIntoConstraints = false

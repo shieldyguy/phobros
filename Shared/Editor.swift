@@ -756,14 +756,14 @@ struct Filmstrip: View {
                     }
                 }
                 .frame(width: max(baseW, 0), height: thumbH, alignment: .leading)
-                .background(Color.white.opacity(0.06))
+                .background(Theme.dune)
                 .clipShape(RoundedRectangle(cornerRadius: 6))
                 .offset(x: x0, y: thumbTop)
 
                 // Picture lane: red = mine on screen, blue = theirs.
                 ForEach(model.pictureSegments) { seg in
                     Rectangle()
-                        .fill(seg.mine ? Color.red : Color.blue)
+                        .fill(seg.mine ? Theme.now : Theme.then)
                         .frame(width: max(1, CGFloat(seg.end - seg.start) * pps), height: 6)
                         .offset(x: x0 + CGFloat(seg.start) * pps, y: thumbTop + thumbH + 4)
                 }
@@ -772,7 +772,7 @@ struct Filmstrip: View {
                     marker(i, x: x0 + CGFloat(model.swaps[i]) * pps, pps: pps)
                 }
 
-                Capsule().fill(.white)
+                Capsule().fill(Theme.ink)
                     .frame(width: 3, height: thumbH + 18)
                     .offset(x: w / 2 - 1.5, y: thumbTop - 4)
                     .shadow(radius: 2)
@@ -809,17 +809,17 @@ struct Filmstrip: View {
                 Image(systemName: "xmark.circle.fill")
                     .font(.system(size: 20))
                     .symbolRenderingMode(.palette)
-                    .foregroundStyle(.white, .red)
+                    .foregroundStyle(.white, Theme.now)
             }
             .buttonStyle(.plain)
             .opacity(selected ? 1 : 0)
             .disabled(!selected)
             .frame(height: 22)
             Rectangle()
-                .fill(selected ? Color.yellow : Color.white)
+                .fill(selected ? Theme.mark : Theme.ink)
                 .frame(width: 2, height: thumbH + 12)
                 .overlay(alignment: .top) {
-                    Circle().fill(selected ? Color.yellow : Color.white).frame(width: 9, height: 9).offset(y: -3)
+                    Circle().fill(selected ? Theme.mark : Theme.ink).frame(width: 9, height: 9).offset(y: -3)
                 }
         }
         .frame(width: 32)
@@ -848,11 +848,11 @@ struct RecordButton: View {
     var body: some View {
         Button(action: action) {
             ZStack {
-                Circle().stroke(Color.primary, lineWidth: 3).frame(width: 64, height: 64)
+                Circle().stroke(Theme.ink, lineWidth: 3).frame(width: 64, height: 64)
                 if recording {
-                    RoundedRectangle(cornerRadius: 5).fill(.red).frame(width: 26, height: 26)
+                    RoundedRectangle(cornerRadius: 5).fill(Theme.now).frame(width: 26, height: 26)
                 } else {
-                    Circle().fill(.red).frame(width: 52, height: 52)
+                    Circle().fill(Theme.now).frame(width: 52, height: 52)
                 }
             }
         }
@@ -880,23 +880,24 @@ struct EditorView: View {
             Filmstrip(model: model)
             if model.hasPending && model.hasBase {
                 HStack {
-                    Text("Theirs").font(.caption)
+                    Text("then").font(Theme.font(13)).foregroundStyle(Theme.muted)
                     Slider(value: $model.blend, in: 0...1)
                         .onChange(of: model.blend) { _, _ in model.applyBlend() }
-                    Text("Mine").font(.caption)
+                    Text("now").font(Theme.font(13)).foregroundStyle(Theme.now)
                 }
             }
             transport
             if model.speakerWarning && model.hasBase {
                 Label("Headphones in, or the mic hears the original too.", systemImage: "headphones")
-                    .font(.footnote).foregroundStyle(.orange)
+                    .font(Theme.font(13)).foregroundStyle(Theme.now)
             }
             if !model.status.isEmpty {
-                Text(model.status).font(.footnote).foregroundStyle(.secondary)
+                Text(model.status).font(Theme.font(13)).foregroundStyle(Theme.muted)
             }
         }
         .padding(.horizontal)
         .padding(.bottom, 8)
+        .background(Theme.sand.ignoresSafeArea())
         .task { await model.startCamera() }
         .onDisappear { model.stopCamera() }
         .sheet(item: $share) { item in ShareSheet(items: [item.url]) }
@@ -1034,8 +1035,8 @@ struct ExtensionHome: View {
     private var home: some View {
         VStack(spacing: 16) {
             Spacer()
-            Text("Phobros").font(.largeTitle.bold())
-            Text("Play along with it. Send it back.").foregroundStyle(.secondary)
+            Text("Phobros").font(Theme.font(34, bold: true))
+            Text("Play along with it. Send it back.").foregroundStyle(Theme.muted)
             if model.canUndo {
                 Button { editing = true } label: {
                     Label("Back to your take", systemImage: "waveform").frame(maxWidth: .infinity)
@@ -1057,7 +1058,7 @@ struct ExtensionHome: View {
             }
             .buttonStyle(.bordered).controlSize(.large)
             Text("Long-press a video in Messages > Copy, then open Phobros.")
-                .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                .font(Theme.font(13)).foregroundStyle(Theme.muted).multilineTextAlignment(.center)
             Spacer()
         }
         .padding()

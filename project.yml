@@ -41,6 +41,7 @@ targets:
         NSPhotoLibraryUsageDescription: Phobros shows your videos and photos so you can play along with them.
         NSPhotoLibraryAddUsageDescription: Phobros saves the videos you make to Photos.
         ITSAppUsesNonExemptEncryption: false
+        UIAppFonts: [OpenGorton-Regular.otf, OpenGorton-Bold.otf]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.lunchfirm.phobros
@@ -65,6 +66,7 @@ targets:
         NSCameraUsageDescription: Phobros films your part to go with the recording.
         NSPhotoLibraryUsageDescription: Phobros shows your videos and photos so you can play along with them.
         NSPhotoLibraryAddUsageDescription: Phobros saves the videos you make to Photos.
+        UIAppFonts: [OpenGorton-Regular.otf, OpenGorton-Bold.otf]
         NSExtension:
           NSExtensionPointIdentifier: com.apple.message-payload-provider
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).MessagesViewController
