@@ -21,6 +21,16 @@ struct LibraryView: View {
                         Color.clear
                             .aspectRatio(1, contentMode: .fit)
                             .overlay { AssetThumb(asset: a) }
+                            .overlay(alignment: .bottomTrailing) {
+                                if a.mediaType == .video {
+                                    Text(AssetThumb.format(a.duration))
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .monospacedDigit()
+                                        .foregroundStyle(.white)
+                                        .shadow(color: .black.opacity(0.6), radius: 2, y: 0.5)
+                                        .padding(.trailing, 5).padding(.bottom, 4)
+                                }
+                            }
                             .overlay(alignment: .topTrailing) {
                                 if a.localIdentifier == current && editor.canUndo {
                                     Circle().fill(.red).frame(width: 9, height: 9).padding(6)
@@ -119,18 +129,11 @@ struct AssetThumb: View {
     @State private var image: UIImage?
 
     var body: some View {
-        ZStack(alignment: .bottomTrailing) {
+        ZStack {
             if let image {
                 Image(uiImage: image).resizable().scaledToFill()
             } else {
                 Color.gray.opacity(0.2)
-            }
-            if asset.mediaType == .video {
-                Text(Self.format(asset.duration))
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .shadow(radius: 2)
-                    .padding(5)
             }
         }
         .task(id: asset.localIdentifier) {
@@ -154,7 +157,7 @@ struct AssetThumb: View {
         }
     }
 
-    private static func format(_ d: TimeInterval) -> String {
+    static func format(_ d: TimeInterval) -> String {
         let s = Int(d.rounded())
         return String(format: "%d:%02d", s / 60, s % 60)
     }
