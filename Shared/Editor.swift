@@ -39,8 +39,15 @@ final class EditorModel: ObservableObject {
     let player = AVPlayer()
     private(set) lazy var capture = TakeCapture()
     @Published private(set) var captureReady = false
-    private var history: [Base] = []
-    private var pending: Pass?
+    /// What was opened. Never changes for the life of the session.
+    private var origin: Base = .none
+    /// Bounced layers, bottom to top. A bounce renders nothing: it closes the layer you were on.
+    private var sunk: [Layer] = []
+    /// The layer being recorded into.
+    private var live: Layer?
+    private var sunkSpans: [[ClosedRange<Double>]] = []
+    /// How much of the timeline the filmstrip thumbnails cover.
+    private var thumbCover: Double = 0
     private var timeObserver: Any?
     private var scrubbing = false
     private var recordTimer: Timer?
@@ -63,7 +70,7 @@ final class EditorModel: ObservableObject {
     /// Why the last bounce needed a fallback encoder, if it did. Empty when the first try worked.
     private var bounceNote = ""
 
-    private var base: Base { history.last ?? .none }
+    private var base: Base { origin }
 
     /// Timeline length the filmstrip draws, growing live while you record past the end.
     var displayDuration: Double {
@@ -72,6 +79,7 @@ final class EditorModel: ObservableObject {
 
     /// How much of the strip the base thumbnails cover.
     var baseFraction: Double {
+        if built != nil { return thumbCover > 0 ? min(1, thumbCover / displayDuration) : 0 }
         switch base {
         case .none: return 0
         case .still: return 1
@@ -79,7 +87,7 @@ final class EditorModel: ObservableObject {
         }
     }
 
-    var hasResult: Bool { hasPending || history.count > 1 }
+    var hasResult: Bool { live != nil || !sunk.isEmpty }
 
     /// Every clip of the pass, plus the one being recorded right now.
     var liveSpans: [ClosedRange<Double>] {
@@ -101,8 +109,7 @@ final class EditorModel: ObservableObject {
 
     /// The picture lane under the filmstrip: same rule the bounce uses.
     var pictureSegments: [PictureLogic.Seg] {
-        var spans = takeSpans
-        if let from = recordingFrom { spans.append(from...(from + recordingElapsed)) }
+        let spans = liveSpans
         guard !spans.isEmpty else { return [] }
         let baseEnd: Double?
         switch base {
@@ -110,8 +117,13 @@ final class EditorModel: ObservableObject {
         case .still: baseEnd = displayDuration
         case .video: baseEnd = baseDuration
         }
-        return PictureLogic.segments(baseEnd: baseEnd, takes: spans.map { (start: $0.lowerBound, end: $0.upperBound) },
-                                     total: displayDuration, swaps: swaps)
+        var layers: [(takes: [(start: Double, end: Double)], swaps: [Double])] = []
+        for (i, below) in sunkSpans.enumerated() {
+            layers.append((takes: below.map { (start: $0.lowerBound, end: $0.upperBound) },
+                           swaps: sunk.indices.contains(i) ? sunk[i].swaps : []))
+        }
+        layers.append((takes: spans.map { (start: $0.lowerBound, end: $0.upperBound) }, swaps: swaps))
+        return PictureLogic.segments(baseEnd: baseEnd, layers: layers, total: displayDuration)
     }
 
     /// Where a swap marker can live right now (only once there's a take to swap to).
@@ -153,7 +165,7 @@ final class EditorModel: ObservableObject {
     private func applyPicture() {
         // While recording, the markers belong to the take being made, not the pass you're hearing.
         guard phase != .recording else { return }
-        pending?.swaps = swaps
+        live?.swaps = swaps
         guard !stale, let built, let item = player.currentItem else { return }
         item.videoComposition = built.picture(swaps)
     }
@@ -194,8 +206,12 @@ final class EditorModel: ObservableObject {
         baseAudio = [:]
         bounceNote = ""
         Scratch.clear()
-        pending = nil
-        history = []
+        live = nil
+        sunk = []
+        sunkSpans = []
+        origin = .none
+        built = nil
+        thumbCover = 0
         still = nil
         thumbnails = []
         swaps = []
@@ -204,7 +220,7 @@ final class EditorModel: ObservableObject {
         status = "loading…"
         phase = .working
         let b = await load()
-        history = [b]
+        origin = b
         if case .none = b { hasBase = false } else { hasBase = true }
         await showCurrent(at: 0)
         await refreshThumbnails()
@@ -222,9 +238,10 @@ final class EditorModel: ObservableObject {
     }
 
     private func showCurrent(at t: Double) async {
-        if pending != nil { await rebuild(at: t); return }
+        if live != nil || !sunk.isEmpty { await rebuild(at: t); return }
         pauseTransport()
         stale = false
+        sunkSpans = []
         takeSpans = []
         hasPending = false
         built = nil
@@ -232,7 +249,7 @@ final class EditorModel: ObservableObject {
         selectedSwap = nil
         rig.setTakes([])
         rig.setBase(await baseAudioURL())
-        rig.setLevels(base: 1, take: 1)
+        rig.setLevels(base: 1, layers: [])
         switch base {
         case .video(let u):
             still = nil
@@ -256,6 +273,22 @@ final class EditorModel: ObservableObject {
     }
 
     private func refreshThumbnails() async {
+        if let b = built {
+            // The strip shows what you would see: the whole stack, with its cuts.
+            let gen = AVAssetImageGenerator(asset: b.composition)
+            gen.videoComposition = b.picture(swaps)
+            gen.maximumSize = CGSize(width: 200, height: 200)
+            let d = b.duration.seconds
+            var imgs: [UIImage] = []
+            for i in 0..<8 {
+                let t = CMTime(seconds: d * (Double(i) + 0.5) / 8, preferredTimescale: 600)
+                if let cg = try? await gen.image(at: t).image { imgs.append(UIImage(cgImage: cg)) }
+            }
+            guard built != nil, !imgs.isEmpty else { return }
+            thumbnails = imgs
+            thumbCover = d
+            return
+        }
         switch base {
         case .none:
             thumbnails = []
@@ -351,15 +384,11 @@ final class EditorModel: ObservableObject {
 
     /// The blend slider, live: just two gains on the running mix. The bounce reads the same number.
     func applyBlend() {
-        guard pending != nil else {
-            rig.setLevels(base: 1, take: 1)
-            return
-        }
-        pending?.blend = blend
-        // Stale: the rig is still playing the previous pass at the levels it was bounced with.
+        live?.blend = blend
+        // Stale: the rig is still playing what was rolling when the last take ended.
         guard !stale else { return }
-        let g = Pass.gains(blend)
-        rig.setLevels(base: g.theirs, take: g.mine)
+        let lv = Pass.levels(sunk.map(\.blend) + [live != nil ? blend : 0.5])
+        rig.setLevels(base: lv.base, layers: lv.layers)
     }
 
     // MARK: Camera + audio
@@ -488,16 +517,10 @@ final class EditorModel: ObservableObject {
         recordTimer = nil
         phase = .working
         let allSwaps = swaps
-        var newSwaps = swaps
-        for s in swapsBefore { if let i = newSwaps.firstIndex(of: s) { newSwaps.remove(at: i) } }
         let spansBefore = takeSpans
         let mic = rig.endCapture()
-        let old = pending
         func giveUp(_ why: String) {
             status = why
-            // Back to the pass that was (and still is) on the player.
-            swaps = old?.swaps ?? []
-            takeSpans = old == nil ? [] : spansBefore
             recordingFrom = nil
             recordingElapsed = 0
             phase = .idle
@@ -514,64 +537,40 @@ final class EditorModel: ObservableObject {
         var audioPunch = punch
         if let mic { audioPunch = recordPunch + (mic.start - mark) }
 
-        // Show the take on the strip right away; nothing audible changes yet.
+        // Show the clip on the strip right away; nothing audible changes yet.
         let takeLen = ((try? await AVURLAsset(url: r.url).load(.duration)) ?? .zero).seconds
         let from = max(0, punch.seconds)
         let to = max(from, punch.seconds + takeLen)
         duration = max(duration, to)
-        let span = from...to
-        takeSpans = spansBefore + [span]
+        takeSpans = spansBefore + [from...to]
         recordingFrom = nil
         recordingElapsed = 0
-        let clip = Clip(takeURL: r.url, takeAudioURL: mic?.url, punch: punch, audioPunch: audioPunch)
-        let overlaps = spansBefore.contains { max($0.lowerBound, span.lowerBound) < min($0.upperBound, span.upperBound) }
 
-        if var same = old, !overlaps {
-            // Empty stretch of the timeline: it simply joins the pass. Nothing is flattened.
-            same.clips.append(clip)
-            same.swaps = allSwaps
-            pending = same
-            swaps = allSwaps
-        } else {
-            if let old {
-                // Recorded over one of the pass's own clips, so that pass goes down first. Same
-                // timeline, so the new clip's offsets carry over to the bounced base unchanged.
-                // The transport is parked for it: commit() bounces this way and is known to work.
-                pauseTransport()
-                await settleTask?.value
-                status = "bouncing…"
-                do {
-                    let sound = await baseAudioURL()
-                    let out = Scratch.file("bounce-\(history.count)-\(UUID().uuidString.prefix(6)).mp4")
-                    let done = try await Bounce.flatten(old, baseSound: sound, to: out)
-                    history.append(.video(out))
-                    hasBase = true
-                    baseDuration = done.built.duration.seconds
-                    bounceNote = done.note
-                    status = done.note
-                } catch {
-                    giveUp("bounce failed: \(Diag.chain(error))")
-                    return
-                }
-            }
-            pending = Pass(base: base, clips: [clip], swaps: newSwaps, blend: blend)
-            swaps = newSwaps
-            takeSpans = [span]
-        }
+        // It joins the layer you're on. Where it covers an earlier clip of that layer it wins,
+        // like punching in on tape; the earlier clip stays underneath, so undo brings it back.
+        // Nothing is flattened, ever, until you save or send.
+        var layer = live ?? Layer(clips: [], swaps: [], blend: blend)
+        layer.clips.append(Clip(takeURL: r.url, takeAudioURL: mic?.url, punch: punch, audioPunch: audioPunch))
+        layer.swaps = allSwaps
+        layer.blend = blend
+        live = layer
         hasPending = true
         updateUndo()
         stale = true
         phase = .idle
         await settle() // no-op while still rolling; then it happens on the next pause, scrub or play
-        if old != nil, overlaps { await refreshThumbnails() }
     }
 
-    /// Re-renders the picture of the pending take (after a picture change). Blend never needs this.
+    private func session() -> Pass {
+        live?.swaps = swaps
+        live?.blend = blend
+        return Pass(base: origin, layers: sunk + [live ?? Layer(clips: [], swaps: [], blend: 0.5)])
+    }
+
+    /// Rebuilds what the player and the rig hold from the session. Blend and cuts never need this.
     func rebuild(at t: Double? = nil) async {
-        guard var p = pending else { return }
-        p.swaps = swaps
-        p.blend = blend
-        pending = p
+        guard live != nil || !sunk.isEmpty else { return }
+        let p = session()
         let wasPlaying = player.rate != 0
         pauseTransport()
         stale = false
@@ -583,46 +582,43 @@ final class EditorModel: ObservableObject {
             item.videoComposition = b.videoComposition
             player.replaceCurrentItem(with: item)
             rig.setBase(sound)
-            rig.setTakes(p.clips.compactMap { c in c.takeAudioURL.map { (url: $0, offset: c.audioPunch.seconds) } })
+            rig.setTakes(b.sounds)
             applyBlend()
             still = nil
             duration = b.duration.seconds
-            if case .video = p.base { baseDuration = b.baseDuration.seconds }
-            takeSpans = b.takeRanges.map { $0.start.seconds...$0.end.seconds }
-            hasPending = true
+            if case .video = origin { baseDuration = b.baseDuration.seconds }
+            let spans = b.layerRanges.map { $0.map { $0.start.seconds...max($0.start.seconds, $0.end.seconds) } }
+            takeSpans = live == nil ? [] : (spans.last ?? [])
+            sunkSpans = Array(spans.dropLast())
+            hasPending = live != nil
             await seek(t ?? playhead)
             if wasPlaying { startPlayback(from: playhead) }
+            Task { await self.refreshThumbnails() }
         } catch {
             status = "mix error: \(Diag.chain(error))"
         }
         updateUndo()
     }
 
-    /// Flattens the pending take into a new base video (scratch only).
-    func commit() async {
-        // One bounce at a time: the phase is taken before the first suspension, so a second tap
-        // (or Save landing on top of Send) can't start another on the same files.
-        guard phase == .idle, pending != nil else { return }
+    /// Bounce: the layer you've been recording becomes part of "then", so the next thing you
+    /// record plays along with it instead of over it. Nothing is rendered, so it is instant,
+    /// and undo opens the layer back up with every clip in it.
+    func bounce() async {
+        guard phase == .idle, live != nil else { return }
         phase = .working
         pauseTransport()
         await settleTask?.value
-        guard let p = pending else { phase = .idle; return }
-        let t = playhead
-        status = "bouncing…"
-        do {
-            let sound = await baseAudioURL()
-            let out = Scratch.file("bounce-\(history.count)-\(UUID().uuidString.prefix(6)).mp4")
-            let done = try await Bounce.flatten(p, baseSound: sound, to: out)
-            history.append(.video(out))
-            pending = nil
-            hasBase = true
-            bounceNote = done.note
-            status = done.note
-            await showCurrent(at: t)
-            await refreshThumbnails()
-        } catch {
-            status = "bounce failed: \(Diag.chain(error))"
-        }
+        guard var layer = live else { phase = .idle; return }
+        layer.swaps = swaps
+        layer.blend = blend
+        sunk.append(layer)
+        live = nil
+        swaps = []
+        selectedSwap = nil
+        blend = 0.5
+        hasBase = true
+        hasPending = false
+        await showCurrent(at: playhead)
         phase = .idle
     }
 
@@ -631,35 +627,59 @@ final class EditorModel: ObservableObject {
         pauseTransport()
         await settleTask?.value
         guard phase == .idle else { return }
-        if var p = pending, p.clips.count > 1 {
+        if var layer = live {
             // One clip at a time, newest first.
-            p.clips.removeLast()
-            pending = p
-        } else if pending != nil {
-            pending = nil
-        } else if history.count > 1 {
-            history.removeLast()
+            layer.clips.removeLast()
+            if layer.clips.isEmpty {
+                live = nil
+                swaps = []
+            } else {
+                live = layer
+            }
+        } else if let layer = sunk.popLast() {
+            // Un-bounce: the last layer opens back up.
+            live = layer
+            swaps = layer.swaps
+            blend = layer.blend
         } else {
             return
         }
+        selectedSwap = nil
+        hasPending = live != nil
+        if case .none = origin { hasBase = !sunk.isEmpty } else { hasBase = true }
         phase = .working
-        await showCurrent(at: 0)
-        await refreshThumbnails()
+        await showCurrent(at: playhead)
+        if built == nil { await refreshThumbnails() }
         phase = .idle
     }
 
     private func updateUndo() {
-        canUndo = pending != nil || history.count > 1
+        canUndo = live != nil || !sunk.isEmpty
     }
 
     // MARK: Output
 
+    /// The one place anything is rendered: the whole session, to one file. The session itself
+    /// is left exactly as it was.
     func finishedVideo() async -> URL? {
-        guard phase == .idle else { return nil }
-        await commit()
-        // A take that could not be flattened is never left out of what gets saved or sent.
-        guard pending == nil, phase == .idle, history.count > 1, case .video(let u) = base else { return nil }
-        return u
+        guard phase == .idle, hasResult else { return nil }
+        phase = .working
+        defer { phase = .idle }
+        pauseTransport()
+        await settleTask?.value
+        let p = session()
+        status = "rendering…"
+        do {
+            let sound = await baseAudioURL()
+            let out = Scratch.file("out-\(UUID().uuidString.prefix(8)).mp4")
+            let done = try await Bounce.flatten(p, baseSound: sound, to: out)
+            bounceNote = done.note
+            status = done.note
+            return out
+        } catch {
+            status = "render failed: \(Diag.chain(error))"
+            return nil
+        }
     }
 
     func saveToPhotos() async {
@@ -977,6 +997,17 @@ struct EditorView: View {
                         .onChange(of: model.blend) { _, _ in model.applyBlend() }
                     Text("now").font(Theme.font(13)).foregroundStyle(Theme.now)
                 }
+            }
+            if model.hasPending {
+                Button { Task { await model.bounce() } } label: {
+                    Text("Bounce")
+                        .font(Theme.font(15, bold: true))
+                        .foregroundStyle(Theme.now)
+                        .padding(.horizontal, 24).padding(.vertical, 8)
+                        .background(Theme.dune, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(model.phase != .idle)
             }
             transport
             if model.speakerWarning && model.hasBase {

@@ -44,28 +44,79 @@ struct Clip {
     let audioPunch: CMTime
 }
 
-/// One overdub layer: any number of clips that don't overlap each other, laid onto a base,
-/// not yet flattened. Recording somewhere that's still empty just adds a clip.
+/// One layer of recording: clips in the order they were made, the picture cuts, the blend.
+/// Clips may overlap; within a layer the newest one wins, like punching in on tape, and the
+/// older one stays underneath so undo brings it back.
+struct Layer {
+    var clips: [Clip]
+    /// Swap markers (timeline seconds). Each one toggles between this layer and what's below it.
+    var swaps: [Double]
+    /// 0 = all of what's below, 1 = all this layer, 0.5 = both at full level.
+    var blend: Double
+}
+
+/// The whole session: a base and the layers on it, bottom to top. Nothing here is rendered;
+/// a bounce only closes a layer and starts the next one.
 struct Pass {
     let base: Base
-    var clips: [Clip]
-    /// Swap markers (timeline seconds). Each one toggles whose picture is on screen.
-    var swaps: [Double]
-    /// 0 = all theirs, 1 = all mine, 0.5 = both at full level.
-    var blend: Double
+    var layers: [Layer]
+
+    /// Overlapping clips in one layer: false = the newest replaces the older (tape). Flip to
+    /// true and they are all heard; nothing else needs to change.
+    static let clipsSum = false
 
     /// The one blend law, shared by the live mix and the bounce.
     static func gains(_ blend: Double) -> (theirs: Float, mine: Float) {
         (Float(min(1, 2 * (1 - blend))), Float(min(1, 2 * blend)))
     }
+
+    /// Level of the base and of each layer once every blend above it is applied.
+    static func levels(_ blends: [Double]) -> (base: Float, layers: [Float]) {
+        var below: Float = 1
+        var out = [Float](repeating: 1, count: blends.count)
+        for i in blends.indices.reversed() {
+            let g = gains(blends[i])
+            out[i] = g.mine * below
+            below *= g.theirs
+        }
+        return (below, out)
+    }
+
+    /// `r` with every part covered by `cuts` removed.
+    static func minus(_ r: CMTimeRange, _ cuts: [CMTimeRange]) -> [CMTimeRange] {
+        var out = [r]
+        for c in cuts where c.duration > .zero {
+            var next: [CMTimeRange] = []
+            for o in out {
+                let x = o.intersection(c)
+                guard x.isValid, x.duration > .zero else { next.append(o); continue }
+                if x.start > o.start { next.append(CMTimeRange(start: o.start, end: x.start)) }
+                if o.end > x.end { next.append(CMTimeRange(start: x.end, end: o.end)) }
+            }
+            out = next
+        }
+        return out
+    }
 }
 
 enum Bounce {
+    /// One clip's sound on the timeline: file second zero is at `offset`, and it is heard only
+    /// during `audible` (a newer clip of the same layer may cover the rest).
+    struct Sound {
+        let url: URL
+        let offset: Double
+        let layer: Int
+        let audible: [ClosedRange<Double>]
+    }
+
     struct Built {
         let composition: AVComposition
         let videoComposition: AVVideoComposition
         let audioMix: AVAudioMix
-        let takeRanges: [CMTimeRange]
+        /// Where each clip's picture sits, per layer.
+        let layerRanges: [[CMTimeRange]]
+        /// Every clip's sound, for the live mix.
+        let sounds: [Sound]
         let duration: CMTime
         let baseDuration: CMTime
         /// Same composition, new picture cuts. Cheap enough to swap onto a playing item.
@@ -125,48 +176,54 @@ enum Bounce {
         let comp = AVMutableComposition()
         var sources: [AVAsset] = []
         if case .video(let u) = p.base { try requireFile(u, "base video") }
-        guard !p.clips.isEmpty else { throw PhobrosError.emptyTake }
 
         // Where each clip's picture and sound sit on the timeline.
         struct Plan {
+            let layer: Int
             let take: AVURLAsset
             let audioURL: URL?
+            let offset: Double
             let from: CMTime, at: CMTime, len: CMTime
             let aFrom: CMTime, aAt: CMTime, aLen: CMTime
             let aSrc: AVAssetTrack?
         }
         var plans: [Plan] = []
         var needed = CMTime.zero
-        for c in p.clips {
-            try requireFile(c.takeURL, "take video")
-            if let u = c.takeAudioURL { try requireFile(u, "take audio") }
-            let take = AVURLAsset(url: c.takeURL)
-            sources.append(take)
-            let takeDur = try await take.load(.duration)
-            var from = CMTime.zero
-            var at = q(c.punch)
-            if at < .zero { from = .zero - at; at = .zero }
-            guard takeDur.isNumeric else { throw PhobrosError.emptyTake }
-            let takeLen = takeDur - from
-            guard takeLen > .zero else { throw PhobrosError.emptyTake }
+        for (li, layer) in p.layers.enumerated() {
+            for c in layer.clips {
+                try requireFile(c.takeURL, "take video")
+                if let u = c.takeAudioURL { try requireFile(u, "take audio") }
+                let take = AVURLAsset(url: c.takeURL)
+                sources.append(take)
+                let takeDur = try await take.load(.duration)
+                var from = CMTime.zero
+                var at = q(c.punch)
+                if at < .zero { from = .zero - at; at = .zero }
+                guard takeDur.isNumeric else { throw PhobrosError.emptyTake }
+                let takeLen = takeDur - from
+                guard takeLen > .zero else { throw PhobrosError.emptyTake }
 
-            var aFrom = CMTime.zero
-            var aAt = q(c.audioPunch)
-            var aLen = CMTime.zero
-            var aSrc: AVAssetTrack?
-            if let u = c.takeAudioURL {
-                let sound = AVURLAsset(url: u)
-                sources.append(sound)
-                if let d = try? await sound.load(.duration), d.isNumeric {
-                    if aAt < .zero { aFrom = .zero - aAt; aAt = .zero }
-                    aLen = d - aFrom
-                    if aLen > .zero { aSrc = try? await sound.loadTracks(withMediaType: .audio).first }
+                var aFrom = CMTime.zero
+                var aAt = q(c.audioPunch)
+                var aLen = CMTime.zero
+                var aSrc: AVAssetTrack?
+                if let u = c.takeAudioURL {
+                    let sound = AVURLAsset(url: u)
+                    sources.append(sound)
+                    if let d = try? await sound.load(.duration), d.isNumeric {
+                        if aAt < .zero { aFrom = .zero - aAt; aAt = .zero }
+                        aLen = d - aFrom
+                        if aLen > .zero { aSrc = try? await sound.loadTracks(withMediaType: .audio).first }
+                    }
                 }
+                if aSrc == nil { aLen = .zero }
+                plans.append(Plan(layer: li, take: take, audioURL: c.takeAudioURL, offset: c.audioPunch.seconds,
+                                  from: from, at: at, len: takeLen, aFrom: aFrom, aAt: aAt, aLen: aLen, aSrc: aSrc))
+                needed = CMTimeMaximum(needed, CMTimeMaximum(at + takeLen, aAt + aLen))
             }
-            if aSrc == nil { aLen = .zero }
-            plans.append(Plan(take: take, audioURL: c.takeAudioURL, from: from, at: at, len: takeLen,
-                              aFrom: aFrom, aAt: aAt, aLen: aLen, aSrc: aSrc))
-            needed = CMTimeMaximum(needed, CMTimeMaximum(at + takeLen, aAt + aLen))
+        }
+        if plans.isEmpty {
+            guard case .video = p.base else { throw PhobrosError.emptyTake }
         }
 
         let baseURL: URL?
@@ -220,10 +277,11 @@ enum Bounce {
         }
 
         // Each clip gets its own picture track and its own sound track.
-        var tvs: [(track: AVMutableCompositionTrack?, range: CMTimeRange, src: AVAssetTrack?)] = []
-        var tas: [(track: AVMutableCompositionTrack, range: CMTimeRange)] = []
+        var tvs: [(layer: Int, track: AVMutableCompositionTrack?, range: CMTimeRange, src: AVAssetTrack?)] = []
+        var tas: [(plan: Int, track: AVMutableCompositionTrack)] = []
+        var aRanges: [CMTimeRange] = []
         var timeline = baseDur
-        for pl in plans {
+        for (pi, pl) in plans.enumerated() {
             var takeRange = CMTimeRange(start: pl.at, duration: pl.len)
             var tv: AVMutableCompositionTrack?
             var tSrc: AVAssetTrack?
@@ -234,13 +292,13 @@ enum Bounce {
                 takeRange = got.range
                 tSrc = t
             }
-            tvs.append((tv, takeRange, tSrc))
+            tvs.append((pl.layer, tv, takeRange, tSrc))
             var aRange = CMTimeRange(start: pl.aAt, duration: pl.aLen)
             if audio, let t = pl.aSrc {
                 let want = CMTimeRange(start: pl.aFrom, duration: pl.aLen)
                 do {
                     if let got = try await lay(t, want, at: pl.aAt, in: comp, .audio, label: "take audio") {
-                        tas.append((got.track, got.range))
+                        tas.append((pi, got.track))
                         aRange = got.range
                     }
                 } catch {
@@ -251,17 +309,30 @@ enum Bounce {
                     sources.append(wa)
                     guard let wt = try await wa.loadTracks(withMediaType: .audio).first else { throw error }
                     if let got = try await lay(wt, want, at: pl.aAt, in: comp, .audio, label: "take audio wav") {
-                        tas.append((got.track, got.range))
+                        tas.append((pi, got.track))
                         aRange = got.range
                     }
                 }
             }
+            aRanges.append(aRange)
             timeline = CMTimeMaximum(timeline, CMTimeMaximum(takeRange.end, aRange.end))
         }
         // The bounce is exactly as long as what is in it; the preview has no sound tracks, so its
         // timeline is worked out from where the sound would be.
         let total = audio ? comp.duration : CMTimeMaximum(timeline, comp.duration)
         guard total.isNumeric, total > .zero else { throw PhobrosError.emptyTake }
+
+        // Sound inside a layer: each clip is heard wherever no newer clip of its layer covers it.
+        var audible: [[CMTimeRange]] = []
+        for (pi, pl) in plans.enumerated() {
+            var newer: [CMTimeRange] = []
+            if !Pass.clipsSum {
+                for (qi, other) in plans.enumerated() where qi > pi && other.layer == pl.layer {
+                    newer.append(aRanges[qi])
+                }
+            }
+            audible.append(aRanges[pi].duration > .zero ? Pass.minus(aRanges[pi], newer) : [])
+        }
 
         // Picture: one at a time, decided by PictureLogic from the swap markers.
         let pictureSrc = bSrc ?? tvs.compactMap(\.src).first
@@ -277,10 +348,22 @@ enum Bounce {
             if let src = tv.src { tTs.append(try await fit(src, into: render)) } else { tTs.append(.identity) }
         }
         let baseEnd: Double? = bvRange?.end.seconds
-        let takeSpans = tvs.map { (start: $0.range.start.seconds, end: $0.range.end.seconds) }
+        var layerTakes: [[(start: Double, end: Double)]] = Array(repeating: [], count: p.layers.count)
+        var slot: [[Int]] = Array(repeating: [], count: p.layers.count)
+        var layerRanges: [[CMTimeRange]] = Array(repeating: [], count: p.layers.count)
+        for (i, tv) in tvs.enumerated() {
+            layerTakes[tv.layer].append((start: tv.range.start.seconds, end: tv.range.end.seconds))
+            slot[tv.layer].append(i)
+            layerRanges[tv.layer].append(tv.range)
+        }
+        let storedSwaps = p.layers.map(\.swaps)
+        let top = p.layers.count - 1
 
+        // `swaps` are the top layer's markers (the ones being edited); lower layers keep theirs.
         let picture: ([Double]) -> AVVideoComposition = { swaps in
-            let segs = PictureLogic.segments(baseEnd: baseEnd, takes: takeSpans, total: total.seconds, swaps: swaps)
+            var spec: [(takes: [(start: Double, end: Double)], swaps: [Double])] = []
+            for i in layerTakes.indices { spec.append((takes: layerTakes[i], swaps: i == top ? swaps : storedSwaps[i])) }
+            let segs = PictureLogic.segments(baseEnd: baseEnd, layers: spec, total: total.seconds)
             // The instructions tile [0, total] by construction: each starts where the last ended,
             // none is empty, none passes `total`, and whatever is left over is closed with black.
             var instructions: [AVMutableVideoCompositionInstruction] = []
@@ -304,8 +387,9 @@ enum Bounce {
             for (i, seg) in segs.enumerated() {
                 let end = i == segs.count - 1 ? total
                     : CMTimeMinimum(total, CMTime(seconds: seg.end, preferredTimescale: 600))
-                if seg.mine, let k = seg.clip, tvs.indices.contains(k) {
-                    add(to: end, tvs[k].track, tTs[k], tvs[k].track == nil ? nil : tvs[k].range)
+                if let L = seg.layer, let k = seg.clip, slot.indices.contains(L), slot[L].indices.contains(k) {
+                    let j = slot[L][k]
+                    add(to: end, tvs[j].track, tTs[j], tvs[j].track == nil ? nil : tvs[j].range)
                 } else {
                     add(to: end, bv, bT, bvRange)
                 }
@@ -317,32 +401,44 @@ enum Bounce {
             vc.instructions = instructions
             return vc
         }
-        let vc = picture(p.swaps)
+        let vc = picture(p.layers.last?.swaps ?? [])
 
-        // Audio: one blend control, both at unity in the middle; 2 ms fades on every clip.
-        let (theirs, mine) = Pass.gains(p.blend)
+        // Audio: every layer's blend applied down the stack; 2 ms fades wherever a clip starts or stops being heard.
+        let levels = Pass.levels(p.layers.map(\.blend))
         var params: [AVMutableAudioMixInputParameters] = []
         if let ba {
             let pm = AVMutableAudioMixInputParameters(track: ba)
-            pm.setVolume(theirs, at: .zero)
+            pm.setVolume(levels.base, at: .zero)
             params.append(pm)
         }
         for ta in tas {
+            let g = levels.layers[plans[ta.plan].layer]
             let pm = AVMutableAudioMixInputParameters(track: ta.track)
-            if ta.range.duration <= fade + fade {
-                pm.setVolume(mine, at: .zero)
-            } else {
-                pm.setVolumeRamp(fromStartVolume: 0, toEndVolume: mine,
-                                 timeRange: CMTimeRange(start: ta.range.start, duration: fade))
-                pm.setVolumeRamp(fromStartVolume: mine, toEndVolume: 0,
-                                 timeRange: CMTimeRange(start: ta.range.end - fade, duration: fade))
+            pm.setVolume(0, at: .zero)
+            for r in audible[ta.plan] {
+                if r.duration <= fade + fade {
+                    pm.setVolume(g, at: r.start)
+                    pm.setVolume(0, at: r.end)
+                } else {
+                    pm.setVolumeRamp(fromStartVolume: 0, toEndVolume: g,
+                                     timeRange: CMTimeRange(start: r.start, duration: fade))
+                    pm.setVolumeRamp(fromStartVolume: g, toEndVolume: 0,
+                                     timeRange: CMTimeRange(start: r.end - fade, duration: fade))
+                }
             }
             params.append(pm)
         }
         let mix = AVMutableAudioMix()
         mix.inputParameters = params
 
-        return Built(composition: comp, videoComposition: vc, audioMix: mix, takeRanges: tvs.map(\.range),
+        var sounds: [Sound] = []
+        for (pi, pl) in plans.enumerated() {
+            guard let u = pl.audioURL, pl.aSrc != nil else { continue }
+            sounds.append(Sound(url: u, offset: pl.offset, layer: pl.layer,
+                                audible: audible[pi].map { $0.start.seconds...max($0.start.seconds, $0.end.seconds) }))
+        }
+
+        return Built(composition: comp, videoComposition: vc, audioMix: mix, layerRanges: layerRanges, sounds: sounds,
                      duration: total, baseDuration: baseDur, picture: picture, sources: sources)
     }
 
@@ -666,36 +762,49 @@ enum StillVideo {
 
 /// Whose picture is on screen, as a plain rule anyone can reason about:
 /// start on theirs, each swap marker toggles, and where only one video exists, that one shows.
+/// Whose picture is on screen, as a plain rule anyone can reason about. Going up the stack:
+/// where a layer has a clip and nothing below has picture, the clip shows; where both exist,
+/// that layer's swap markers toggle between them, starting on what's below. Within a layer the
+/// newest clip is the one that counts.
 enum PictureLogic {
     struct Seg: Identifiable {
         var start: Double
         var end: Double
+        /// The top layer is on screen.
         var mine: Bool
-        /// Which clip is on screen when `mine`.
+        /// Which layer and clip are on screen; nil is the base (or nothing).
+        var layer: Int?
         var clip: Int?
         var id: Double { start }
     }
 
-    static func segments(baseEnd: Double?, takes: [(start: Double, end: Double)],
-                         total: Double, swaps: [Double]) -> [Seg] {
+    static func segments(baseEnd: Double?, layers: [(takes: [(start: Double, end: Double)], swaps: [Double])],
+                         total: Double) -> [Seg] {
         guard total > 0 else { return [] }
         var cuts: Set<Double> = [0, total]
-        for t in takes { cuts.insert(t.start); cuts.insert(t.end) }
         if let baseEnd { cuts.insert(baseEnd) }
-        for s in swaps { cuts.insert(s) }
+        for l in layers {
+            for t in l.takes { cuts.insert(t.start); cuts.insert(t.end) }
+            for s in l.swaps { cuts.insert(s) }
+        }
         let pts = cuts.filter { $0 >= 0 && $0 <= total }.sorted()
         var out: [Seg] = []
         for (s, e) in zip(pts, pts.dropFirst()) where e > s {
             let mid = (s + e) / 2
-            let hasBase = baseEnd.map { mid < $0 } ?? false
-            let k = takes.firstIndex { mid >= $0.start && mid < $0.end }
-            let flipped = swaps.filter { $0 <= mid }.count % 2 == 1
-            let mine = (hasBase && k != nil) ? flipped : k != nil
-            let clip = mine ? k : nil
-            if let last = out.last, last.mine == mine, last.clip == clip {
+            var has = baseEnd.map { mid < $0 } ?? false
+            var layer: Int?
+            var clip: Int?
+            for (i, l) in layers.enumerated() {
+                guard let k = l.takes.lastIndex(where: { mid >= $0.start && mid < $0.end }) else { continue }
+                let flipped = l.swaps.filter { $0 <= mid }.count % 2 == 1
+                if !has || flipped { layer = i; clip = k }
+                has = true
+            }
+            let mine = layer != nil && layer == layers.count - 1
+            if let last = out.last, last.layer == layer, last.clip == clip {
                 out[out.count - 1].end = e
             } else {
-                out.append(Seg(start: s, end: e, mine: mine, clip: clip))
+                out.append(Seg(start: s, end: e, mine: mine, layer: layer, clip: clip))
             }
         }
         return out

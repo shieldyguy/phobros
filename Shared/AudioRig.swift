@@ -11,8 +11,8 @@ final class AudioRig {
     private var baseFile: AVAudioFile?
     private var baseURL: URL?
     /// One player per clip of the pending pass.
-    private var takes: [(node: AVAudioPlayerNode, file: AVAudioFile, offset: Double, url: URL)] = []
-    private var takeVolume: Float = 1
+    private var takes: [(node: AVAudioPlayerNode, file: AVAudioFile, sound: Bounce.Sound)] = []
+    private var layerLevels: [Float] = []
     private var recorder: MicRecorder?
     private let sink = MicSink()
     private var micLive = false
@@ -48,27 +48,27 @@ final class AudioRig {
         baseFile = open(url, on: baseNode)
     }
 
-    /// `offset` is where each clip's file second zero sits on the timeline (may be negative).
-    func setTakes(_ list: [(url: URL, offset: Double)]) {
-        if list.map(\.url) == takes.map(\.url) {
-            for i in takes.indices { takes[i].offset = list[i].offset }
-            return
-        }
+    /// One player per clip, in every layer.
+    func setTakes(_ list: [Bounce.Sound]) {
         for t in takes {
             t.node.stop()
             engine.detach(t.node)
         }
         takes = []
-        for item in list {
+        for sound in list {
             let node = AVAudioPlayerNode()
             engine.attach(node)
-            guard let f = open(item.url, on: node) else {
+            guard let f = open(sound.url, on: node) else {
                 engine.detach(node)
                 continue
             }
-            node.volume = takeVolume
-            takes.append((node, f, item.offset, item.url))
+            node.volume = level(sound.layer)
+            takes.append((node, f, sound))
         }
+    }
+
+    private func level(_ layer: Int) -> Float {
+        layerLevels.indices.contains(layer) ? layerLevels[layer] : 1
     }
 
     private func open(_ url: URL?, on node: AVAudioPlayerNode) -> AVAudioFile? {
@@ -79,10 +79,10 @@ final class AudioRig {
         return f
     }
 
-    func setLevels(base: Float, take: Float) {
+    func setLevels(base: Float, layers: [Float]) {
         baseNode.volume = base
-        takeVolume = take
-        for t in takes { t.node.volume = take }
+        layerLevels = layers
+        for t in takes { t.node.volume = level(t.sound.layer) }
     }
 
     // MARK: Playback
@@ -94,7 +94,23 @@ final class AudioRig {
         guard start() else { return }
         let when = AVAudioTime(hostTime: host)
         if let f = baseFile { schedule(baseNode, f, fileTime: t, host: host, start: when) }
-        for k in takes { schedule(k.node, k.file, fileTime: t - k.offset, host: host, start: when) }
+        for k in takes {
+            // Only the stretches where this clip is the one heard; each goes out at its own host time.
+            let rate = k.file.processingFormat.sampleRate
+            var any = false
+            for span in k.sound.audible where span.upperBound > t {
+                let from = max(span.lowerBound, t)
+                let first = max(0, AVAudioFramePosition(((from - k.sound.offset) * rate).rounded()))
+                let want = AVAudioFramePosition(((span.upperBound - from) * rate).rounded())
+                let count = min(want, k.file.length - first)
+                guard count > 0 else { continue }
+                let at = AVAudioTime(hostTime: host + AVAudioTime.hostTime(forSeconds: from - t))
+                k.node.scheduleSegment(k.file, startingFrame: first, frameCount: AVAudioFrameCount(count),
+                                       at: at, completionHandler: nil)
+                any = true
+            }
+            if any { k.node.play(at: when) }
+        }
     }
 
     private func schedule(_ node: AVAudioPlayerNode, _ f: AVAudioFile, fileTime: Double, host: UInt64, start: AVAudioTime) {
