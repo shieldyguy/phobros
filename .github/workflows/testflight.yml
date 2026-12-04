@@ -88,8 +88,7 @@ jobs:
             local log="$RUNNER_TEMP/$1.log"; shift
             if "$@" 2>&1 | perl -pe 'BEGIN{$t=time} printf "[%3d] ", time-$t' > "$log"; then
               grep -E '^\[ *[0-9]+\] (SwiftDriver |SwiftCompile|Ld |CodeSign|GenerateDSYM|CompileAssetCatalogVariant|[^ ].*(warning|error):|\*\* |    Signing Identity|    Provisioning Profile)' "$log" | cut -c1-180 || true
-              sed -n '/Build Timing Summary/,$p' "$log" | cut -c1-180
-              tail -n 1 "$log"
+              echo "--- timeline (first line of each second)"; awk '{k=substr($0,1,5)} k!=p {print substr($0,1,150); p=k}' "$log"
             else
               tail -n 200 "$log"; return 1
             fi
@@ -125,6 +124,17 @@ jobs:
             echo "Exported and checked $(basename "$RUNNER_TEMP"/export/*.ipa)"
           }
           rm -f "$RUNNER_TEMP/ExportOptions.plist"
+
+          # xcodebuild spends its first seconds starting up on a cold machine. Use them to pull the
+          # asset compiler, the Swift compiler and the SDK modules the app imports off disk.
+          (
+            mkdir -p "$RUNNER_TEMP/warm" && cd "$RUNNER_TEMP/warm"
+            xcrun actool "$GITHUB_WORKSPACE/App/Assets.xcassets" --compile . --platform iphoneos \
+              --minimum-deployment-target 17.0 --app-icon AppIcon --output-partial-info-plist warm.plist &
+            cat "$GITHUB_WORKSPACE"/{App,Shared,Messages}/*.swift | grep -E '^import [A-Za-z]+$' | sort -u > warm.swift
+            xcrun --sdk iphoneos swiftc -target arm64-apple-ios17.0 -O -wmo -c warm.swift -o warm.o &
+            wait
+          ) >/dev/null 2>&1 &
 
           # Fast path: compile without signing and let the export sign once for the store. That skips
           # making a development cert and profiles on every run. An archive signed that way carries no

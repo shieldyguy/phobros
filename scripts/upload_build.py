@@ -3,8 +3,11 @@
     python3 scripts/upload_build.py path/to/App.ipa [--wait SECONDS]
 
 Sends just the binary; Xcode's own uploader also waits on two server-side "analysis" round
-trips first, which is most of a minute and a half for an app this size. Exits non-zero if Apple
-rejects the build, and exits 3 if nothing was committed (safe to retry another way)."""
+trips first, which is most of a minute and a half for an app this size. Done as soon as Apple
+has the build and starts processing it, like Xcode. Processing itself takes minutes, so the
+verdict on earlier builds is printed at the start of each run instead; --wait SECONDS keeps
+watching this one. Exits non-zero if Apple rejects the build, and exits 3 if nothing was
+committed (safe to retry another way)."""
 import hashlib, plistlib, sys, time, urllib.error, urllib.request, zipfile
 from urllib.parse import quote
 from asc import api
@@ -14,7 +17,7 @@ def say(msg):
     print(f"[{time.time() - t0:5.1f}s] {msg}", flush=True)
 
 ipa = sys.argv[1]
-wait = int(sys.argv[sys.argv.index("--wait") + 1]) if "--wait" in sys.argv else 180
+wait = int(sys.argv[sys.argv.index("--wait") + 1]) if "--wait" in sys.argv else 0
 
 with zipfile.ZipFile(ipa) as z:
     name = next(n for n in z.namelist() if n.count("/") == 2 and n.endswith(".app/Info.plist"))
@@ -38,6 +41,15 @@ try:
             if a["attributes"]["bundleId"] == bundle_id]
     if not apps:
         bail(f"No app with bundle id {bundle_id} in App Store Connect.")
+    try:  # how the last few builds fared; never a reason to stop
+        recent = api("GET", f"/v1/apps/{apps[0]['id']}/buildUploads?sort=-uploadedDate&limit=4&{quote('fields[buildUploads]')}=cfBundleVersion,state,uploadedDate")["data"]
+        for i, u in enumerate(recent):
+            st = u["attributes"].get("state") or {}
+            print(f"  earlier build {u['attributes'].get('cfBundleVersion')}: {st.get('state')}")
+            for d in st.get("errors") or []:
+                print(f"{'::warning::' if i == 0 else '    '}Build {u['attributes'].get('cfBundleVersion')} was rejected by App Store Connect: {d.get('code')}: {d.get('description')}")
+    except SystemExit as e:
+        print(f"  (could not list earlier builds: {e.code})")
     upload = api("POST", "/v1/buildUploads", {"data": {
         "type": "buildUploads",
         "attributes": {"cfBundleShortVersionString": version, "cfBundleVersion": build, "platform": "IOS"},
@@ -69,8 +81,7 @@ except SystemExit as e:
     bail(str(e.code))
 say("Committed; waiting for App Store Connect to accept it")
 
-# From here the build is Apple's. PROCESSING means it was accepted and is on its way to
-# TestFlight; keep watching for a while so a rejection turns the run red instead of going unseen.
+# From here the build is Apple's. PROCESSING means it was accepted and is on its way to TestFlight.
 last = None
 while True:
     state = api("GET", f"/v1/buildUploads/{upload['id']}")["data"]["attributes"].get("state") or {}
@@ -87,10 +98,9 @@ while True:
         sys.exit("Upload failed: App Store Connect rejected the build.")
     if last == "COMPLETE":
         break
-    if time.time() - t0 > wait:
-        if last == "PROCESSING":
-            say("Still processing; not waiting longer.")
-            break
-        sys.exit(f"Upload did not start processing within {wait}s (state {last}).")
-    time.sleep(3)
+    if last == "PROCESSING" and time.time() - t0 > wait:
+        break
+    if time.time() - t0 > max(wait, 120):
+        sys.exit(f"Upload did not start processing in time (state {last}).")
+    time.sleep(1 if last != 'PROCESSING' else 5)
 say("Upload succeeded.")
