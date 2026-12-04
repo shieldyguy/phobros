@@ -61,10 +61,13 @@ final class TakeCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
         }
     }
 
-    func switchCamera() {
+    /// Works mid-recording too: both cameras deliver the same frame size, so the file just
+    /// carries on with the other camera after a brief hold on the last frame.
+    func switchCamera(to pos: AVCaptureDevice.Position) {
         queue.async {
+            guard pos != self.position else { return }
             self.session.beginConfiguration()
-            try? self.attachCamera(self.position == .back ? .front : .back)
+            try? self.attachCamera(pos)
             self.orientConnection()
             self.session.commitConfiguration()
         }

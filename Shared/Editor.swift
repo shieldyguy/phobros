@@ -31,6 +31,7 @@ final class EditorModel: ObservableObject {
     @Published private(set) var canUndo = false
     @Published private(set) var speakerWarning = false
     @Published var status = ""
+    @Published private(set) var frontCamera = false
     /// Trim, as in Photos: where the finished video starts and ends. Nothing is cut; playback
     /// and Save/Send honor it. `trimOut` nil means the end, wherever that is.
     @Published private(set) var trimIn: Double = 0
@@ -484,9 +485,11 @@ final class EditorModel: ObservableObject {
 
     var cameraReady: Bool { captureReady }
 
-    func flipCamera() {
-        guard captureReady, phase != .recording else { return }
-        capture.switchCamera()
+    /// Any time, including while recording.
+    func setCamera(front: Bool) {
+        guard captureReady, front != frontCamera else { return }
+        frontCamera = front
+        capture.switchCamera(to: front ? .front : .back)
     }
 
     // MARK: Recording
@@ -1118,14 +1121,22 @@ struct EditorView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 10))
                     .padding(8)
             }
-            if model.cameraReady && model.phase != .recording {
-                Button { model.flipCamera() } label: {
-                    Image(systemName: "arrow.triangle.2.circlepath.camera")
-                        .font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(.white)
-                        .padding(10)
-                        .background(.black.opacity(0.35), in: Circle())
+            if model.cameraReady {
+                // Which camera, always visible, switchable any time: tap the dim one.
+                HStack(spacing: 10) {
+                    Image(systemName: "camera.fill").font(.system(size: 13))
+                    Button { model.setCamera(front: true) } label: {
+                        Text("front").opacity(model.frontCamera ? 1 : 0.4)
+                    }
+                    Button { model.setCamera(front: false) } label: {
+                        Text("rear").opacity(model.frontCamera ? 0.4 : 1)
+                    }
                 }
+                .font(Theme.font(14, bold: true))
+                .foregroundStyle(.white)
+                .buttonStyle(.plain)
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(.black.opacity(0.4), in: Capsule())
                 .padding(10)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
             }
