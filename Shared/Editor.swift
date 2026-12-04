@@ -54,6 +54,8 @@ final class EditorModel: ObservableObject {
     private let rig = AudioRig()
     private var built: Bounce.Built?
     private var baseAudio: [URL: Task<URL?, Never>] = [:]
+    /// Why the last bounce needed a fallback encoder, if it did. Empty when the first try worked.
+    private var bounceNote = ""
 
     private var base: Base { history.last ?? .none }
 
@@ -165,6 +167,7 @@ final class EditorModel: ObservableObject {
         rig.setBase(nil)
         rig.setTake(nil, offset: 0)
         baseAudio = [:]
+        bounceNote = ""
         Scratch.clear()
         pending = nil
         history = []
@@ -474,15 +477,16 @@ final class EditorModel: ObservableObject {
             // take's offsets carry over to the bounced base unchanged.
             status = "bouncing…"
             do {
-                let b = try await Bounce.build(old)
+                let sound = await baseAudioURL()
                 let out = Scratch.file("bounce-\(history.count)-\(UUID().uuidString.prefix(6)).mp4")
-                try await Bounce.export(b, to: out)
+                let done = try await Bounce.flatten(old, baseSound: sound, to: out)
                 history.append(.video(out))
                 hasBase = true
-                baseDuration = b.duration.seconds
-                status = ""
+                baseDuration = done.built.duration.seconds
+                bounceNote = done.note
+                status = done.note
             } catch {
-                giveUp("bounce failed: \(error.localizedDescription)")
+                giveUp("bounce failed: \(Diag.chain(error))")
                 return
             }
         }
@@ -524,32 +528,35 @@ final class EditorModel: ObservableObject {
             await seek(t ?? playhead)
             if wasPlaying { startPlayback(from: playhead) }
         } catch {
-            status = "mix error: \(error.localizedDescription)"
+            status = "mix error: \(Diag.chain(error))"
         }
         updateUndo()
     }
 
     /// Flattens the pending take into a new base video (scratch only).
     func commit() async {
-        guard pending != nil else { return }
+        // One bounce at a time: the phase is taken before the first suspension, so a second tap
+        // (or Save landing on top of Send) can't start another on the same files.
+        guard phase == .idle, pending != nil else { return }
+        phase = .working
         pauseTransport()
         await settleTask?.value
-        guard let p = pending else { return }
+        guard let p = pending else { phase = .idle; return }
         let t = playhead
-        phase = .working
         status = "bouncing…"
         do {
-            let b = try await Bounce.build(p)
+            let sound = await baseAudioURL()
             let out = Scratch.file("bounce-\(history.count)-\(UUID().uuidString.prefix(6)).mp4")
-            try await Bounce.export(b, to: out)
+            let done = try await Bounce.flatten(p, baseSound: sound, to: out)
             history.append(.video(out))
             pending = nil
             hasBase = true
-            status = ""
+            bounceNote = done.note
+            status = done.note
             await showCurrent(at: t)
             await refreshThumbnails()
         } catch {
-            status = "bounce failed: \(error.localizedDescription)"
+            status = "bounce failed: \(Diag.chain(error))"
         }
         phase = .idle
     }
@@ -579,8 +586,10 @@ final class EditorModel: ObservableObject {
     // MARK: Output
 
     func finishedVideo() async -> URL? {
+        guard phase == .idle else { return nil }
         await commit()
-        guard history.count > 1, case .video(let u) = base else { return nil }
+        // A take that could not be flattened is never left out of what gets saved or sent.
+        guard pending == nil, phase == .idle, history.count > 1, case .video(let u) = base else { return nil }
         return u
     }
 
@@ -591,9 +600,9 @@ final class EditorModel: ObservableObject {
             try await PHPhotoLibrary.shared().performChanges {
                 PHAssetCreationRequest.creationRequestForAssetFromVideo(atFileURL: url)
             }
-            status = "Saved to Photos"
+            status = bounceNote.isEmpty ? "Saved to Photos" : "Saved to Photos · \(bounceNote)"
         } catch {
-            status = "couldn't save: \(error.localizedDescription)"
+            status = "couldn't save: \(Diag.chain(error))"
         }
         phase = .idle
     }

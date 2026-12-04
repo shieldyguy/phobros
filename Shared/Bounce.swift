@@ -60,112 +60,168 @@ enum Bounce {
 
     static let fade = CMTime(value: 2, timescale: 1000) // 2 ms in and out on every take
 
+    /// Every placement on one sample-exact timescale. Punches arrive as host-clock sums whose
+    /// timescales have overflowed and been rounded; the composition gets clean numbers instead.
+    private static func q(_ t: CMTime) -> CMTime {
+        t.isNumeric ? CMTimeConvertScale(t, timescale: 48_000, method: .roundHalfAwayFromZero) : .zero
+    }
+
+    /// Adds a track holding the part of `want` (source time) that `src` really has, at the place
+    /// it belongs on the timeline. A file's duration is its longest track, so asking any one
+    /// track for the whole file runs off its end, and that is what breaks an export.
+    /// Nothing to insert means no track at all (an empty track is its own way to fail).
+    private static func lay(_ src: AVAssetTrack, _ want: CMTimeRange, at: CMTime, in comp: AVMutableComposition,
+                            _ type: AVMediaType) async throws -> (track: AVMutableCompositionTrack, range: CMTimeRange)? {
+        let have = try await src.load(.timeRange)
+        let r = have.intersection(want)
+        guard r.isValid, r.start.isNumeric, r.duration.isNumeric, r.duration > .zero else { return nil }
+        guard let dst = comp.addMutableTrack(withMediaType: type, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+            return nil
+        }
+        let start = q(at + (r.start - want.start))
+        do {
+            try dst.insertTimeRange(r, of: src, at: start)
+        } catch {
+            comp.removeTrack(dst)
+            throw error
+        }
+        return (dst, CMTimeRange(start: start, duration: r.duration))
+    }
+
     /// `audio: false` gives a picture-only composition for the preview player (AudioRig plays the sound).
-    static func build(_ p: Pass, audio: Bool = true) async throws -> Built {
+    /// `baseSound` is the base's sound already decoded to PCM (what the preview plays); the bounce
+    /// uses it in place of the source's own audio track, so no codec or channel layout can trip it.
+    static func build(_ p: Pass, audio: Bool = true, baseSound: URL? = nil) async throws -> Built {
         let comp = AVMutableComposition()
         let take = AVURLAsset(url: p.takeURL)
         let takeDur = try await take.load(.duration)
         var from = CMTime.zero
-        var at = p.punch
+        var at = q(p.punch)
         if at < .zero { from = .zero - at; at = .zero }
+        guard takeDur.isNumeric else { throw PhobrosError.emptyTake }
         let takeLen = takeDur - from
         guard takeLen > .zero else { throw PhobrosError.emptyTake }
 
         var aFrom = CMTime.zero
-        var aAt = p.audioPunch
+        var aAt = q(p.audioPunch)
         var aLen = CMTime.zero
         var aSrc: AVAssetTrack?
         if let u = p.takeAudioURL {
             let sound = AVURLAsset(url: u)
-            let d = try await sound.load(.duration)
-            if aAt < .zero { aFrom = .zero - aAt; aAt = .zero }
-            aLen = d - aFrom
-            if aLen > .zero { aSrc = try await sound.loadTracks(withMediaType: .audio).first }
+            if let d = try? await sound.load(.duration), d.isNumeric {
+                if aAt < .zero { aFrom = .zero - aAt; aAt = .zero }
+                aLen = d - aFrom
+                if aLen > .zero { aSrc = try? await sound.loadTracks(withMediaType: .audio).first }
+            }
         }
         if aSrc == nil { aLen = .zero }
-        let aEnd = aAt + aLen
 
         let baseURL: URL?
         switch p.base {
         case .none: baseURL = nil
         case .video(let u): baseURL = u
-        case .still(let img): baseURL = try await StillVideo.make(img, duration: CMTimeMaximum(at + takeLen, aEnd))
+        case .still(let img): baseURL = try await StillVideo.make(img, duration: CMTimeMaximum(at + takeLen, aAt + aLen))
         }
 
         var baseDur = CMTime.zero
         var bv: AVMutableCompositionTrack?
         var ba: AVMutableCompositionTrack?
         var bSrc: AVAssetTrack?
+        var bvRange: CMTimeRange?
         if let baseURL {
             let base = AVURLAsset(url: baseURL)
             baseDur = try await base.load(.duration)
-            let r = CMTimeRange(start: .zero, duration: baseDur)
-            if let t = try await base.loadTracks(withMediaType: .video).first {
-                bv = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
-                try bv?.insertTimeRange(r, of: t, at: .zero)
+            guard baseDur.isNumeric else { throw PhobrosError.exportFailed }
+            let whole = CMTimeRange(start: .zero, duration: baseDur)
+            if let t = try await base.loadTracks(withMediaType: .video).first,
+               let got = try await lay(t, whole, at: .zero, in: comp, .video) {
+                bv = got.track
+                bvRange = got.range
                 bSrc = t
             }
-            if audio, let t = try await base.loadTracks(withMediaType: .audio).first {
-                ba = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
-                try ba?.insertTimeRange(r, of: t, at: .zero)
+            if audio {
+                if let u = baseSound {
+                    // File frame n is base time n / rate, so it sits at zero.
+                    let pcm = AVURLAsset(url: u)
+                    if let t = try? await pcm.loadTracks(withMediaType: .audio).first,
+                       let d = try? await pcm.load(.duration), d.isNumeric,
+                       let got = try? await lay(t, CMTimeRange(start: .zero, duration: d), at: .zero, in: comp, .audio) {
+                        ba = got.track
+                    }
+                }
+                if ba == nil, let t = try? await base.loadTracks(withMediaType: .audio).first,
+                   let got = try? await lay(t, whole, at: .zero, in: comp, .audio) {
+                    ba = got.track
+                }
             }
         }
 
-        let takeRange = CMTimeRange(start: at, duration: takeLen)
-        let src = CMTimeRange(start: from, duration: takeLen)
+        var takeRange = CMTimeRange(start: at, duration: takeLen)
         var tv: AVMutableCompositionTrack?
         var ta: AVMutableCompositionTrack?
         var tSrc: AVAssetTrack?
-        if let t = try await take.loadTracks(withMediaType: .video).first {
-            tv = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
-            try tv?.insertTimeRange(src, of: t, at: at)
+        var tvRange: CMTimeRange?
+        if let t = try await take.loadTracks(withMediaType: .video).first,
+           let got = try await lay(t, CMTimeRange(start: from, duration: takeLen), at: at, in: comp, .video) {
+            tv = got.track
+            tvRange = got.range
+            takeRange = got.range
             tSrc = t
         }
-        if audio, let t = aSrc {
-            ta = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
-            try ta?.insertTimeRange(CMTimeRange(start: aFrom, duration: aLen), of: t, at: aAt)
+        var aRange = CMTimeRange(start: aAt, duration: aLen)
+        if audio, let t = aSrc,
+           let got = try await lay(t, CMTimeRange(start: aFrom, duration: aLen), at: aAt, in: comp, .audio) {
+            ta = got.track
+            aRange = got.range
         }
-        let total = CMTimeMaximum(baseDur, CMTimeMaximum(takeRange.end, aEnd))
+        // The bounce is exactly as long as what is in it; the preview has no sound tracks, so its
+        // timeline is worked out from where the sound would be.
+        let timeline = CMTimeMaximum(baseDur, CMTimeMaximum(takeRange.end, aRange.end))
+        let total = audio ? comp.duration : CMTimeMaximum(timeline, comp.duration)
+        guard total.isNumeric, total > .zero else { throw PhobrosError.emptyTake }
 
         // Picture: one at a time, decided by PictureLogic from the swap markers.
         let pictureSrc = bSrc ?? tSrc
         var render = CGSize(width: 1080, height: 1920)
-        if let pictureSrc { render = try await orientedSize(pictureSrc) }
+        if let pictureSrc {
+            let s = try await orientedSize(pictureSrc)
+            if s.width >= 2, s.height >= 2 { render = s }
+        }
         render = CGSize(width: (render.width / 2).rounded() * 2, height: (render.height / 2).rounded() * 2)
         let bT = bSrc == nil ? CGAffineTransform.identity : try await fit(bSrc!, into: render)
         let tT = tSrc == nil ? CGAffineTransform.identity : try await fit(tSrc!, into: render)
-        let baseEnd: Double? = bv == nil ? nil : baseDur.seconds
+        let baseEnd: Double? = bvRange?.end.seconds
         let tStart = takeRange.start.seconds, tEnd = takeRange.end.seconds
 
         let picture: ([Double]) -> AVVideoComposition = { swaps in
             let segs = PictureLogic.segments(baseEnd: baseEnd, takeStart: tStart, takeEnd: tEnd,
                                              total: total.seconds, swaps: swaps)
-            // Exact, contiguous boundaries: first starts at zero, last ends at `total`.
+            // The instructions tile [0, total] by construction: each starts where the last ended,
+            // none is empty, none passes `total`, and whatever is left over is closed with black.
             var instructions: [AVMutableVideoCompositionInstruction] = []
             var cursor = CMTime.zero
-            for (i, seg) in segs.enumerated() {
-                let end = i == segs.count - 1 ? total : CMTime(seconds: seg.end, preferredTimescale: 600)
-                guard end > cursor else { continue }
+            func add(to end: CMTime, _ track: AVMutableCompositionTrack?, _ t: CGAffineTransform, _ has: CMTimeRange?) {
+                guard end > cursor else { return }
                 let ins = AVMutableVideoCompositionInstruction()
                 ins.timeRange = CMTimeRange(start: cursor, end: end)
                 ins.backgroundColor = UIColor.black.cgColor
-                var layers: [AVMutableVideoCompositionLayerInstruction] = []
-                func add(_ track: AVMutableCompositionTrack?, _ t: CGAffineTransform, visible: Bool) {
-                    guard let track else { return }
+                // Only the picture that is on screen, and only where its track has frames.
+                if let track, let has, has.intersection(ins.timeRange).duration > .zero {
                     let l = AVMutableVideoCompositionLayerInstruction(assetTrack: track)
                     l.setTransform(t, at: cursor)
-                    l.setOpacity(visible ? 1 : 0, at: cursor)
-                    layers.append(l)
-                }
-                if seg.mine {
-                    add(tv, tT, visible: true); add(bv, bT, visible: false)
+                    ins.layerInstructions = [l]
                 } else {
-                    add(bv, bT, visible: true); add(tv, tT, visible: false)
+                    ins.layerInstructions = []
                 }
-                ins.layerInstructions = layers
                 instructions.append(ins)
                 cursor = end
             }
+            for (i, seg) in segs.enumerated() {
+                let end = i == segs.count - 1 ? total
+                    : CMTimeMinimum(total, CMTime(seconds: seg.end, preferredTimescale: 600))
+                if seg.mine { add(to: end, tv, tT, tvRange) } else { add(to: end, bv, bT, bvRange) }
+            }
+            add(to: total, nil, .identity, nil)
             let vc = AVMutableVideoComposition()
             vc.renderSize = render
             vc.frameDuration = CMTime(value: 1, timescale: 30)
@@ -184,12 +240,13 @@ enum Bounce {
         }
         if let ta {
             let pm = AVMutableAudioMixInputParameters(track: ta)
-            if aLen <= fade + fade {
+            if aRange.duration <= fade + fade {
                 pm.setVolume(mine, at: .zero)
             } else {
-                pm.setVolumeRamp(fromStartVolume: 0, toEndVolume: mine, timeRange: CMTimeRange(start: aAt, duration: fade))
+                pm.setVolumeRamp(fromStartVolume: 0, toEndVolume: mine,
+                                 timeRange: CMTimeRange(start: aRange.start, duration: fade))
                 pm.setVolumeRamp(fromStartVolume: mine, toEndVolume: 0,
-                                 timeRange: CMTimeRange(start: aEnd - fade, duration: fade))
+                                 timeRange: CMTimeRange(start: aRange.end - fade, duration: fade))
             }
             params.append(pm)
         }
@@ -200,12 +257,67 @@ enum Bounce {
                      duration: total, baseDuration: baseDur, picture: picture)
     }
 
-    static func export(_ b: Built, to url: URL) async throws {
+    // MARK: Flattening
+
+    /// Every attempt that failed, in order, short enough for the status line.
+    struct Failure: LocalizedError {
+        let trail: [String]
+        var errorDescription: String? { trail.joined(separator: " | ") }
+    }
+
+    /// Build + export. `note` is empty unless a fallback had to do the work (then it says why).
+    static func flatten(_ p: Pass, baseSound: URL?, to url: URL) async throws -> (built: Built, note: String) {
+        let b: Built
+        do {
+            b = try await build(p, baseSound: baseSound)
+        } catch {
+            throw Failure(trail: ["build " + Diag.chain(error)])
+        }
+        let trail = try await export(b, to: url)
+        return (b, trail.isEmpty ? "" : "bounced by fallback (" + trail.joined(separator: " | ") + ")")
+    }
+
+    /// Tries the exporter, then the other encoder, then a plain reader/writer render.
+    /// Returns the attempts that failed before one worked; throws them all if none did.
+    @discardableResult
+    static func export(_ b: Built, to url: URL) async throws -> [String] {
+        var trail: [String] = []
+        // The file comes out SDR either way; saying so up front keeps HDR bases (the iPhone
+        // camera's default) on the ordinary 8-bit path from the first frame.
+        let vc = sdr(b.videoComposition)
+        for (name, preset) in [("h264", AVAssetExportPresetHighestQuality), ("hevc", AVAssetExportPresetHEVCHighestQuality)] {
+            do {
+                try await session(b, vc, preset: preset, to: url)
+                return trail
+            } catch {
+                trail.append(name + " " + Diag.chain(error))
+            }
+        }
+        do {
+            try await render(b, vc, to: url)
+            return trail
+        } catch {
+            trail.append("render " + Diag.chain(error))
+        }
         try? FileManager.default.removeItem(at: url)
-        guard let ex = AVAssetExportSession(asset: b.composition, presetName: AVAssetExportPresetHighestQuality) else {
+        throw Failure(trail: trail)
+    }
+
+    private static func sdr(_ vc: AVVideoComposition) -> AVVideoComposition {
+        guard let m = vc.mutableCopy() as? AVMutableVideoComposition else { return vc }
+        m.colorPrimaries = AVVideoColorPrimaries_ITU_R_709_2
+        m.colorTransferFunction = AVVideoTransferFunction_ITU_R_709_2
+        m.colorYCbCrMatrix = AVVideoYCbCrMatrix_ITU_R_709_2
+        return m
+    }
+
+    private static func session(_ b: Built, _ vc: AVVideoComposition, preset: String, to url: URL) async throws {
+        try? FileManager.default.removeItem(at: url)
+        guard let ex = AVAssetExportSession(asset: b.composition, presetName: preset) else {
             throw PhobrosError.noExporter
         }
-        ex.videoComposition = b.videoComposition
+        guard ex.supportedFileTypes.contains(.mp4) else { throw PhobrosError.noExporter }
+        ex.videoComposition = vc
         ex.audioMix = b.audioMix
         ex.outputURL = url
         ex.outputFileType = .mp4
@@ -213,6 +325,111 @@ enum Bounce {
             ex.exportAsynchronously { c.resume() }
         }
         if ex.status != .completed { throw ex.error ?? PhobrosError.exportFailed }
+    }
+
+    private final class Flag: @unchecked Sendable { var done = false }
+
+    /// The same picture and mix, pulled frame by frame and encoded with settings spelled out
+    /// (H.264 no larger than 1920 on the long side, AAC stereo). Slower, but nothing is left to a preset.
+    private static func render(_ b: Built, _ vc: AVVideoComposition, to url: URL) async throws {
+        try? FileManager.default.removeItem(at: url)
+        let reader = try AVAssetReader(asset: b.composition)
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        writer.shouldOptimizeForNetworkUse = true
+        var pairs: [(AVAssetReaderOutput, AVAssetWriterInput)] = []
+
+        let vTracks = try await b.composition.loadTracks(withMediaType: .video)
+        if !vTracks.isEmpty {
+            let out = AVAssetReaderVideoCompositionOutput(videoTracks: vTracks, videoSettings: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            ])
+            out.videoComposition = vc
+            out.alwaysCopiesSampleData = false
+            let size = vc.renderSize
+            let scale = min(1, 1920 / max(size.width, size.height))
+            let w = max(2, Int((size.width * scale / 2).rounded()) * 2)
+            let h = max(2, Int((size.height * scale / 2).rounded()) * 2)
+            let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+                AVVideoCodecKey: AVVideoCodecType.h264,
+                AVVideoWidthKey: w,
+                AVVideoHeightKey: h,
+                AVVideoCompressionPropertiesKey: [
+                    AVVideoAverageBitRateKey: w * h * 6,
+                    AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
+                ] as [String: Any],
+            ])
+            input.expectsMediaDataInRealTime = false
+            guard reader.canAdd(out), writer.canAdd(input) else { throw PhobrosError.noExporter }
+            reader.add(out)
+            writer.add(input)
+            pairs.append((out, input))
+        }
+
+        let aTracks = try await b.composition.loadTracks(withMediaType: .audio)
+        if !aTracks.isEmpty {
+            let out = AVAssetReaderAudioMixOutput(audioTracks: aTracks, audioSettings: [
+                AVFormatIDKey: kAudioFormatLinearPCM,
+                AVSampleRateKey: 48_000,
+                AVNumberOfChannelsKey: 2,
+                AVLinearPCMBitDepthKey: 16,
+                AVLinearPCMIsFloatKey: false,
+                AVLinearPCMIsBigEndianKey: false,
+                AVLinearPCMIsNonInterleaved: false,
+            ])
+            out.audioMix = b.audioMix
+            out.alwaysCopiesSampleData = false
+            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVSampleRateKey: 48_000,
+                AVNumberOfChannelsKey: 2,
+                AVEncoderBitRateKey: 256_000,
+            ])
+            input.expectsMediaDataInRealTime = false
+            guard reader.canAdd(out), writer.canAdd(input) else { throw PhobrosError.noExporter }
+            reader.add(out)
+            writer.add(input)
+            pairs.append((out, input))
+        }
+        guard !pairs.isEmpty else { throw PhobrosError.emptyTake }
+
+        guard reader.startReading() else { throw reader.error ?? PhobrosError.exportFailed }
+        guard writer.startWriting() else {
+            reader.cancelReading()
+            throw writer.error ?? PhobrosError.exportFailed
+        }
+        writer.startSession(atSourceTime: .zero)
+
+        // Both inputs are fed at once; the writer interleaves and holds one back for the other.
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            let group = DispatchGroup()
+            for (i, pair) in pairs.enumerated() {
+                let (out, input) = pair
+                let flag = Flag()
+                group.enter()
+                input.requestMediaDataWhenReady(on: DispatchQueue(label: "phobros.bounce.\(i)")) {
+                    guard !flag.done else { return }
+                    while input.isReadyForMoreMediaData {
+                        if let sb = out.copyNextSampleBuffer(), input.append(sb) { continue }
+                        flag.done = true
+                        input.markAsFinished()
+                        group.leave()
+                        return
+                    }
+                }
+            }
+            group.notify(queue: .global()) { c.resume() }
+        }
+
+        if reader.status != .completed {
+            let why = reader.error ?? writer.error
+            reader.cancelReading()
+            writer.cancelWriting()
+            throw why ?? PhobrosError.exportFailed
+        }
+        if writer.status == .failed { throw writer.error ?? PhobrosError.exportFailed }
+        writer.endSession(atSourceTime: b.duration)
+        await writer.finishWriting()
+        guard writer.status == .completed else { throw writer.error ?? PhobrosError.exportFailed }
     }
 
     /// A base video as a picture-only asset for the player (AudioRig plays its sound), plus the full duration.
@@ -225,11 +442,11 @@ enum Bounce {
             return (asset, seconds)
         }
         let comp = AVMutableComposition()
-        guard let v = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid),
-              (try? v.insertTimeRange(CMTimeRange(start: .zero, duration: dur), of: t, at: .zero)) != nil else {
+        guard dur.isNumeric, let got = try? await lay(t, CMTimeRange(start: .zero, duration: dur), at: .zero,
+                                                      in: comp, .video) else {
             return (asset, seconds)
         }
-        v.preferredTransform = pref
+        got.track.preferredTransform = pref
         return (comp, seconds)
     }
 
@@ -246,12 +463,32 @@ enum Bounce {
         let pref = try await track.load(.preferredTransform)
         let r = CGRect(origin: .zero, size: natural).applying(pref)
         let size = CGSize(width: abs(r.width), height: abs(r.height))
+        guard size.width > 0, size.height > 0 else { return .identity }
         let scale = min(frame.width / size.width, frame.height / size.height)
         var t = pref.concatenating(CGAffineTransform(translationX: -r.minX, y: -r.minY))
         t = t.concatenating(CGAffineTransform(scaleX: scale, y: scale))
         return t.concatenating(CGAffineTransform(
             translationX: (frame.width - size.width * scale) / 2,
             y: (frame.height - size.height * scale) / 2))
+    }
+}
+
+/// An error as its whole chain of causes: "AVFoundation -11800 > OSStatus -12780 (reason)".
+enum Diag {
+    static func chain(_ error: Error) -> String {
+        if let f = error as? Bounce.Failure { return f.trail.joined(separator: " | ") }
+        var parts: [String] = []
+        var next: NSError? = error as NSError
+        while let e = next, parts.count < 4 {
+            var domain = e.domain
+            if domain == NSOSStatusErrorDomain { domain = "OSStatus" }
+            if domain.hasSuffix("ErrorDomain") { domain = String(domain.dropLast("ErrorDomain".count)) }
+            parts.append("\(domain) \(e.code)")
+            next = e.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        var s = parts.joined(separator: " > ")
+        if let why = (error as NSError).localizedFailureReason, !why.isEmpty { s += " (\(why))" }
+        return s
     }
 }
 
