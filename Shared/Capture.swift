@@ -73,7 +73,13 @@ final class TakeCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
         }
     }
 
-    func startRunning() { queue.async { if !self.session.isRunning { self.session.startRunning() } } }
+    /// `then` runs on the main queue once the camera is really up.
+    func startRunning(then: (@Sendable () -> Void)? = nil) {
+        queue.async {
+            if !self.session.isRunning { self.session.startRunning() }
+            if let then { DispatchQueue.main.async(execute: then) }
+        }
+    }
     func stopRunning() { queue.async { if self.session.isRunning { self.session.stopRunning() } } }
 
     /// A sample buffer timestamp converted to the host clock, which is what AudioRig runs on.

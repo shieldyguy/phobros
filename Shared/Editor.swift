@@ -72,6 +72,7 @@ final class EditorModel: ObservableObject {
     private var settleTask: Task<Void, Never>?
     private var recordToken = 0
     private var arming = false
+    private var slowNote = ""
     private let rig = AudioRig()
     private var built: Bounce.Built?
     private var swapsBefore: [Double] = []
@@ -269,13 +270,18 @@ final class EditorModel: ObservableObject {
         blend = 0.5
         status = "loading…"
         phase = .working
+        slowNote = ""
+        var t = CACurrentMediaTime()
         let b = await load()
+        slow("fetch", since: t)
         origin = b
         if case .none = b { hasBase = false } else { hasBase = true }
+        t = CACurrentMediaTime()
         await showCurrent(at: 0)
-        await refreshThumbnails()
-        status = ""
+        slow("show", since: t)
         phase = .idle
+        status = slowNote
+        await refreshThumbnails()
     }
 
     /// The current base video's sound as a PCM scratch file (made once per base), nil if it has none.
@@ -298,8 +304,9 @@ final class EditorModel: ObservableObject {
         swaps = []
         selectedSwap = nil
         rig.setTakes([])
-        rig.setBase(await baseAudioURL())
         rig.setLevels(base: 1, layers: [])
+        // The sound is decoded in the background while the picture goes up.
+        async let sound = baseAudioURL()
         switch base {
         case .video(let u):
             still = nil
@@ -319,6 +326,9 @@ final class EditorModel: ObservableObject {
             baseDuration = 0
         }
         await seek(t)
+        let ta = CACurrentMediaTime()
+        rig.setBase(await sound)
+        slow("sound", since: ta)
         updateUndo()
     }
 
@@ -487,15 +497,33 @@ final class EditorModel: ObservableObject {
             let mic = await AVAudioApplication.requestRecordPermission()
             guard cam, mic else { status = "Phobros needs camera and mic access (Settings > Phobros)"; return }
             do {
+                let t = CACurrentMediaTime()
                 try capture.configure()
+                slow("camera", since: t)
                 captureReady = true
             } catch {
                 status = "camera: \(error.localizedDescription)"
                 return
             }
         }
-        capture.startRunning()
-        rig.warm()
+        // The engine is warmed only once the camera is up: the two starting at the same moment
+        // fight over the audio hardware and can hold the main thread for seconds.
+        capture.startRunning { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let t = CACurrentMediaTime()
+                self.rig.warm()
+                self.slow("engine", since: t)
+            }
+        }
+    }
+
+    /// Anything in the opening path that takes over a second says so, by name, under the buttons.
+    private func slow(_ what: String, since t: Double) {
+        let d = CACurrentMediaTime() - t
+        guard d > 1 else { return }
+        slowNote += (slowNote.isEmpty ? "slow: " : ", ") + String(format: "%@ %.1fs", what, d)
+        if phase == .idle { status = slowNote }
     }
 
     func stopCamera() {
