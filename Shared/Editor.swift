@@ -959,7 +959,7 @@ struct Filmstrip: View {
                 Text(Self.clock(head) + (model.phase == .recording ? "" : " / " + Self.clock(model.isTrimmed ? model.trimEnd - model.trimIn : model.duration)))
                     .font(Theme.font(12))
                     .monospacedDigit()
-                    .foregroundStyle(model.phase == .recording ? Theme.now : Theme.muted)
+                    .foregroundStyle(model.phase == .recording ? Theme.rec : Theme.muted)
                     .allowsHitTesting(false)
             }
         }
@@ -1041,9 +1041,9 @@ struct RecordButton: View {
             ZStack {
                 Circle().stroke(Theme.ink, lineWidth: 3).frame(width: 64, height: 64)
                 if recording {
-                    RoundedRectangle(cornerRadius: 5).fill(Theme.now).frame(width: 26, height: 26)
+                    RoundedRectangle(cornerRadius: 5).fill(Theme.rec).frame(width: 26, height: 26)
                 } else {
-                    Circle().fill(Theme.now).frame(width: 52, height: 52)
+                    Circle().fill(Theme.rec).frame(width: 52, height: 52)
                 }
             }
         }

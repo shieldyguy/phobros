@@ -12,8 +12,9 @@ enum Theme {
     static let ink   = dyn(0x3A342C, 0xE9E1D2)   // text, playhead
     static let muted = dyn(0x8C8273, 0x9C9282)   // secondary text
     static let then  = dyn(0xA79C88, 0x7E7566)   // the base
-    static let now   = dyn(0x667E94, 0x9DB0C3)   // pale slate blue: what you're adding (record, take, "now" picture)
+    static let now   = dyn(0x667E94, 0x9DB0C3)   // pale slate blue: what you're adding (take, "now" picture)
     static let mark  = dyn(0xD6A45A, 0xE0B46A)   // selected swap marker
+    static let rec   = dyn(0xB8482E, 0xD0603F)   // paprika: the record button, and the clock while recording
 
     static let regular = "OpenGorton-Regular"
     static let bold = "OpenGorton-Bold"
