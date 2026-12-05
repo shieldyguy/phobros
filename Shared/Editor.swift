@@ -32,6 +32,10 @@ final class EditorModel: ObservableObject {
     @Published private(set) var speakerWarning = false
     @Published var status = ""
     @Published private(set) var frontCamera = false
+    /// Headphones are connected (even while the sound is sent to the phone speaker instead).
+    @Published private(set) var headphones = false
+    /// You sent the sound to the phone speaker with headphones connected.
+    @Published private(set) var onSpeaker = false
     /// Trim, as in Photos: where the finished video starts and ends. Nothing is cut; playback
     /// and Save/Send honor it. `trimOut` nil means the end, wherever that is.
     @Published private(set) var trimIn: Double = 0
@@ -127,7 +131,23 @@ final class EditorModel: ObservableObject {
 
     func refreshRoute() {
         if phase != .recording { applyMic() }
-        speakerWarning = AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .builtInSpeaker }
+        let speaker = AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .builtInSpeaker }
+        speakerWarning = speaker
+        if !speaker {
+            headphones = true
+            onSpeaker = false
+        } else if !onSpeaker {
+            // On the speaker without having asked for it: there are no headphones.
+            headphones = false
+        }
+    }
+
+    /// Phone speaker or back to the headphones, which stay connected either way.
+    func toggleSpeaker() {
+        guard phase != .recording, headphones else { return }
+        onSpeaker.toggle()
+        try? AVAudioSession.sharedInstance().overrideOutputAudioPort(onSpeaker ? .speaker : .none)
+        refreshRoute()
     }
 
     /// The picture lane under the filmstrip: same rule the bounce uses.
@@ -433,8 +453,8 @@ final class EditorModel: ObservableObject {
         } catch {
             status = "audio: \(error.localizedDescription)"
         }
-        applyMic()
-        speakerWarning = s.currentRoute.outputs.contains { $0.portType == .builtInSpeaker }
+        onSpeaker = false
+        refreshRoute()
     }
 
     /// The phone's own mic records unless you picked another input and it is still plugged in.
@@ -1058,6 +1078,8 @@ struct EditorView: View {
     var onClose: (() -> Void)?
     @State private var share: ShareItem?
     @State private var flash = false
+    /// The camera is the big picture and the video is in the corner.
+    @State private var cameraBig = false
 
     var body: some View {
         VStack(spacing: 12) {
@@ -1107,33 +1129,20 @@ struct EditorView: View {
         .sheet(item: $share) { item in ShareSheet(items: [item.url]) }
     }
 
-    private var preview: some View {
-        ZStack(alignment: .topTrailing) {
-            Color.black
-            if !model.hasBase && !model.hasPending {
-                if model.cameraReady { CameraPreview(session: model.capture.session) }
-            } else if let still = model.still {
-                Image(uiImage: still).resizable().scaledToFit()
-            } else {
-                PlayerLayerView(player: model.player)
-            }
-            if (model.hasBase || model.hasPending) && model.cameraReady {
-                // Always looking through the camera, like a camera app: frame the shot before you
-                // record. The rim turns paprika while it is rolling.
-                CameraPreview(session: model.capture.session)
-                    .frame(width: 112, height: 187)
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 10)
-                            .stroke(model.phase == .recording ? Theme.rec : .white.opacity(0.5),
-                                    lineWidth: model.phase == .recording ? 3 : 1)
-                    }
-                    .padding(8)
-            }
-            if model.cameraReady {
-                // Which camera, always visible, switchable any time: tap the dim one.
+    /// The video you're dubbing onto (or the photo).
+    @ViewBuilder private var videoView: some View {
+        if let still = model.still {
+            Image(uiImage: still).resizable().scaledToFit()
+        } else {
+            PlayerLayerView(player: model.player)
+        }
+    }
+
+    /// Through the camera, with its front/rear switch riding along, low and centered.
+    private var cameraView: some View {
+        CameraPreview(session: model.capture.session)
+            .overlay(alignment: .bottom) {
                 HStack(spacing: 10) {
-                    Image(systemName: "camera.fill").font(.system(size: 13))
                     Button { model.setCamera(front: true) } label: {
                         Text("front").opacity(model.frontCamera ? 1 : 0.4)
                     }
@@ -1144,24 +1153,71 @@ struct EditorView: View {
                 .font(Theme.font(14, bold: true))
                 .foregroundStyle(.white)
                 .buttonStyle(.plain)
-                .padding(.horizontal, 12).padding(.vertical, 8)
+                .padding(.horizontal, 10).padding(.vertical, 7)
                 .background(.black.opacity(0.4), in: Capsule())
-                .padding(10)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                .fixedSize()
+                .padding(.bottom, 8)
             }
-            if model.mics.count > 1 && model.phase != .recording {
-                Menu {
-                    ForEach(model.mics) { mic in
-                        Button { model.chooseMic(mic.id) } label: {
-                            if mic.id == model.activeMic { Label(mic.name, systemImage: "checkmark") } else { Text(mic.name) }
-                        }
+    }
+
+    /// Both the video and the camera are on screen: one big, one in the corner.
+    private var both: Bool { (model.hasBase || model.hasPending) && model.cameraReady }
+
+    private func roundButton(_ icon: String) -> some View {
+        Image(systemName: icon)
+            .font(.system(size: 17, weight: .medium))
+            .foregroundStyle(.white)
+            .frame(width: 40, height: 40)
+            .background(.black.opacity(0.35), in: Circle())
+    }
+
+    private var preview: some View {
+        ZStack(alignment: .topTrailing) {
+            Color.black
+            if !model.hasBase && !model.hasPending {
+                if model.cameraReady { cameraView }
+            } else if both && cameraBig {
+                cameraView
+            } else {
+                videoView
+            }
+            if both {
+                // The other one, in the corner. The rim turns paprika while the camera is rolling.
+                Group {
+                    if cameraBig { videoView.frame(maxWidth: .infinity, maxHeight: .infinity).background(.black) } else { cameraView }
+                }
+                .frame(width: 124, height: 207)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10)
+                        .stroke(model.phase == .recording ? Theme.rec : .white.opacity(0.5),
+                                lineWidth: model.phase == .recording ? 3 : 1)
+                }
+                .padding(8)
+                // Which one is big.
+                Button { cameraBig.toggle() } label: { roundButton("arrow.up.arrow.down") }
+                    .buttonStyle(.plain)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+            }
+            if model.phase != .recording {
+                HStack(spacing: 8) {
+                    if model.mics.count > 1 {
+                        Menu {
+                            ForEach(model.mics) { mic in
+                                Button { model.chooseMic(mic.id) } label: {
+                                    if mic.id == model.activeMic { Label(mic.name, systemImage: "checkmark") } else { Text(mic.name) }
+                                }
+                            }
+                        } label: { roundButton("mic") }
                     }
-                } label: {
-                    Image(systemName: "mic")
-                        .font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(.white)
-                        .padding(10)
-                        .background(.black.opacity(0.35), in: Circle())
+                    if model.headphones {
+                        // Shows where the sound is going; tap for the other.
+                        Button { model.toggleSpeaker() } label: {
+                            roundButton(model.onSpeaker ? "speaker.wave.2.fill" : "headphones")
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
