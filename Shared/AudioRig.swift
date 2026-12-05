@@ -137,6 +137,12 @@ final class AudioRig {
     /// Gets the engine going ahead of time, so pressing play or record never waits on it.
     func warm() { start() }
 
+    /// Lets go of the mic and the speaker. The next play, record or warm starts it again.
+    func shutdown() {
+        stopPlayers()
+        if engine.isRunning { engine.stop() }
+    }
+
     /// Returns once the output has rendered within the last moment (or after 2 s, come what may).
     fileprivate func waitUntilRendering() {
         let fresh = AVAudioTime.hostTime(forSeconds: 0.2)

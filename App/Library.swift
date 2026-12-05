@@ -53,7 +53,9 @@ struct LibraryView: View {
                     Button { request("fresh") { .none } } label: { Image(systemName: "camera") }
                 }
             }
-            .sheet(isPresented: $showSync) { SyncSheet(model: editor).presentationDetents([.medium]) }
+            .sheet(isPresented: $showSync, onDismiss: { if !editing { editor.quiet() } }) {
+                SyncSheet(model: editor).presentationDetents([.medium])
+            }
             .navigationDestination(isPresented: $editing) {
                 EditorView(model: editor)
                     .navigationBarTitleDisplayMode(.inline)

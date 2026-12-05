@@ -574,9 +574,24 @@ final class EditorModel: ObservableObject {
         if phase == .idle { status = slowNote }
     }
 
+    /// The camera, the mic and the sound are on exactly while the editor is on screen with the app
+    /// in front. Leaving either way lets go of all three, and of the audio session, so nothing
+    /// runs behind your back and whatever else was playing can carry on.
     func stopCamera() {
-        pauseTransport()
         if captureReady { capture.stopRunning() }
+        quiet()
+    }
+
+    func quiet() {
+        pauseTransport()
+        rig.shutdown()
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    /// The app is leaving the screen: a take in progress is finished and kept first.
+    func leave() async {
+        if phase == .recording { await stop() }
+        stopCamera()
     }
 
     var cameraReady: Bool { captureReady }
@@ -1278,6 +1293,14 @@ struct EditorView: View {
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
             .receive(on: DispatchQueue.main)) { _ in model.refreshRoute() }
         .onDisappear { model.stopCamera() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
+            .merge(with: NotificationCenter.default.publisher(for: .NSExtensionHostDidEnterBackground))) { _ in
+            Task { await model.leave() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)
+            .merge(with: NotificationCenter.default.publisher(for: .NSExtensionHostWillEnterForeground))) { _ in
+            Task { await model.startCamera() }
+        }
         .sheet(item: $share) { item in ShareSheet(items: [item.url]) }
         .sheet(isPresented: $showSync) { SyncSheet(model: model).presentationDetents([.medium]) }
     }
@@ -1295,7 +1318,7 @@ struct EditorView: View {
     private var cameraView: some View {
         CameraPreview(session: model.capture.session, took: { [weak model] d in model?.noteSlow("camera view", d) })
             .overlay(alignment: .bottom) {
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     Button { model.setCamera(front: true) } label: {
                         Text("front").opacity(model.frontCamera ? 1 : 0.4)
                     }
@@ -1303,10 +1326,10 @@ struct EditorView: View {
                         Text("rear").opacity(model.frontCamera ? 0.4 : 1)
                     }
                 }
-                .font(Theme.font(14, bold: true))
+                .font(Theme.font(12, bold: true))
                 .foregroundStyle(.white)
                 .buttonStyle(.plain)
-                .padding(.horizontal, 10).padding(.vertical, 7)
+                .padding(.horizontal, 9).padding(.vertical, 7)
                 .background(.black.opacity(0.4), in: Capsule())
                 .fixedSize()
                 .padding(.bottom, 8)
@@ -1328,7 +1351,7 @@ struct EditorView: View {
     /// is never torn down and rebuilt, because a camera preview that is re-created re-plumbs the
     /// running camera, and that can hold the whole app for seconds.
     private func slot<V: View>(_ v: V, big: Bool) -> some View {
-        v.frame(width: big ? nil : 124, height: big ? nil : 207)
+        v.frame(width: big ? nil : 140, height: big ? nil : 233)
             .clipShape(RoundedRectangle(cornerRadius: big ? 0 : 10))
             .overlay {
                 RoundedRectangle(cornerRadius: 10)

@@ -35,7 +35,6 @@ targets:
         UILaunchScreen: {}
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         UIRequiresFullScreen: true
-        UIBackgroundModes: [audio]
         NSMicrophoneUsageDescription: Phobros records your part while the backing track plays.
         NSCameraUsageDescription: Phobros films your part to go with the recording.
         NSPhotoLibraryUsageDescription: Phobros shows your videos and photos so you can play along with them.
