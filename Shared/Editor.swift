@@ -518,6 +518,8 @@ final class EditorModel: ObservableObject {
         }
     }
 
+    func noteSlow(_ what: String, _ seconds: Double) { slow(what, since: CACurrentMediaTime() - seconds) }
+
     /// Anything in the opening path that takes over a second says so, by name, under the buttons.
     private func slow(_ what: String, since t: Double) {
         let d = CACurrentMediaTime() - t
@@ -879,9 +881,14 @@ struct CameraPreview: UIViewRepresentable {
         override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
         var pl: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
     }
+    /// Told how long hooking the view up to the camera took.
+    var took: ((Double) -> Void)?
     func makeUIView(context: Context) -> V {
         let v = V()
+        let t = CACurrentMediaTime()
         v.pl.session = session
+        let d = CACurrentMediaTime() - t
+        if let took { DispatchQueue.main.async { took(d) } }
         v.pl.videoGravity = .resizeAspectFill
         v.backgroundColor = .black
         return v
@@ -1168,7 +1175,7 @@ struct EditorView: View {
 
     /// Through the camera, with its front/rear switch riding along, low and centered.
     private var cameraView: some View {
-        CameraPreview(session: model.capture.session)
+        CameraPreview(session: model.capture.session, took: { [weak model] d in model?.noteSlow("camera view", d) })
             .overlay(alignment: .bottom) {
                 HStack(spacing: 10) {
                     Button { model.setCamera(front: true) } label: {
@@ -1199,34 +1206,41 @@ struct EditorView: View {
             .background(.black.opacity(0.35), in: Circle())
     }
 
+    /// Big, or the small window in the top corner. Only the frame changes: the view underneath
+    /// is never torn down and rebuilt, because a camera preview that is re-created re-plumbs the
+    /// running camera, and that can hold the whole app for seconds.
+    private func slot<V: View>(_ v: V, big: Bool) -> some View {
+        v.frame(width: big ? nil : 124, height: big ? nil : 207)
+            .clipShape(RoundedRectangle(cornerRadius: big ? 0 : 10))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(model.phase == .recording ? Theme.rec : .white.opacity(0.5),
+                            lineWidth: model.phase == .recording ? 3 : 1)
+                    .opacity(big ? 0 : 1)
+            }
+            .padding(big ? 0 : 8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+            .zIndex(big ? 0 : 1)
+    }
+
     private var preview: some View {
-        ZStack(alignment: .topTrailing) {
+        let hasVideo = model.hasBase || model.hasPending
+        return ZStack(alignment: .topTrailing) {
             Color.black
-            if !model.hasBase && !model.hasPending {
-                if model.cameraReady { cameraView }
-            } else if both && cameraBig {
-                cameraView
-            } else {
-                videoView
+            if hasVideo {
+                slot(videoView.frame(maxWidth: .infinity, maxHeight: .infinity).background(.black),
+                     big: !(both && cameraBig))
+            }
+            if model.cameraReady {
+                slot(cameraView, big: !hasVideo || cameraBig)
             }
             if both {
-                // The other one, in the corner. The rim turns paprika while the camera is rolling.
-                Group {
-                    if cameraBig { videoView.frame(maxWidth: .infinity, maxHeight: .infinity).background(.black) } else { cameraView }
-                }
-                .frame(width: 124, height: 207)
-                .clipShape(RoundedRectangle(cornerRadius: 10))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 10)
-                        .stroke(model.phase == .recording ? Theme.rec : .white.opacity(0.5),
-                                lineWidth: model.phase == .recording ? 3 : 1)
-                }
-                .padding(8)
                 // Which one is big.
                 Button { cameraBig.toggle() } label: { roundButton("arrow.up.arrow.down") }
                     .buttonStyle(.plain)
                     .padding(10)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                    .zIndex(2)
             }
             if model.phase != .recording {
                 HStack(spacing: 8) {
@@ -1249,9 +1263,10 @@ struct EditorView: View {
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                .zIndex(2)
             }
             if model.phase == .working {
-                ProgressView().tint(.white).frame(maxWidth: .infinity, maxHeight: .infinity)
+                ProgressView().tint(.white).frame(maxWidth: .infinity, maxHeight: .infinity).zIndex(2)
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 14))
