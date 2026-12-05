@@ -4,6 +4,9 @@ on:
     inputs:
       script:
         default: insert
+      with:
+        description: extra source files to compile in
+        default: ''
 jobs:
   repro:
     runs-on: macos-latest
@@ -13,5 +16,5 @@ jobs:
           XC=$(ls -d /Applications/Xcode_*.app | grep -vi beta | sort -V | tail -1)
           sudo xcode-select -s "$XC"
           mkdir r && cp scripts/repro/${{ inputs.script || 'insert' }}.swift r/main.swift
-          swiftc -O -o r/repro r/main.swift
+          swiftc -O -o r/repro r/main.swift ${{ inputs.with }}
           ./r/repro
