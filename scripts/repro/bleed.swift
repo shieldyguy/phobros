@@ -60,18 +60,10 @@ func show(_ name: String, _ mic: [Float], _ ref: [Float]) {
 }
 
 let ref = music(0)
-for db in [-20.0, -30, -40, -50, -60] {
-    show("leak \(Int(db)) dB under beatboxing, room -66", take(ref: ref, leakDB: db, delay: 0.43, room: 0.0005, loud: true), ref)
-}
-for db in [-40.0, -50, -60, -70] {
-    show("leak \(Int(db)) dB, quiet player, room -66", take(ref: ref, leakDB: db, delay: 0.43, room: 0.0005, loud: false), ref)
-}
-show("leak -30 dB, arriving 12 ms EARLY", take(ref: ref, leakDB: -30, delay: -0.012, room: 0.0005, loud: true), ref)
-show("leak -30 dB, on time", take(ref: ref, leakDB: -30, delay: 0, room: 0.0005, loud: true), ref)
-for k in 1...6 {
-    seed = seed &+ UInt64(k) * 7919
-    show("NO leak, beatboxing (must not be found) #\(k)", take(ref: ref, leakDB: nil, delay: 0, room: 0.0005, loud: true), ref)
-}
-for k in 1...4 {
-    show("NO leak, a different song in the room #\(k)", take(ref: music(k), leakDB: -20, delay: 0.2, room: 0.0005, loud: true), ref)
+for d in [0.012, -0.012, -0.05, -0.15, -0.012] {
+    let mic = take(ref: ref, leakDB: -30, delay: d, room: 0.0005, loud: d != -0.15)
+    if let f = Bleed.find(mic: mic, ref: ref, search: -1.0...1.2) {
+        print(String(format: "leak -30 dB at %+.0f ms, wide search: lag %+7.1f ms   confidence %6.1f", d * 1000, f.lag * 1000, f.confidence))
+    }
+    show(String(format: "leak -30 dB at %+.0f ms", d * 1000), mic, ref)
 }
