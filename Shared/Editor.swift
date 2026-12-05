@@ -143,6 +143,17 @@ final class EditorModel: ObservableObject {
         }
     }
 
+    /// Measures, with clicks through the headphones and the mic, how far off a take lands.
+    func syncCheck() async {
+        guard phase == .idle else { return }
+        pauseTransport()
+        phase = .working
+        status = "sync check: turn it up and hold an earbud on the phone's mic"
+        let result = await rig.syncCheck()
+        phase = .idle
+        status = result
+    }
+
     /// Phone speaker or back to the headphones, which stay connected either way.
     func toggleSpeaker() {
         guard phase != .recording, headphones else { return }
@@ -1255,10 +1266,10 @@ struct EditorView: View {
                     }
                     if model.headphones {
                         // Shows where the sound is going; tap for the other.
-                        Button { model.toggleSpeaker() } label: {
-                            roundButton(model.onSpeaker ? "speaker.wave.2.fill" : "headphones")
-                        }
-                        .buttonStyle(.plain)
+                        // Tap for the other; hold for the sync check.
+                        roundButton(model.onSpeaker ? "speaker.wave.2.fill" : "headphones")
+                            .onTapGesture { model.toggleSpeaker() }
+                            .onLongPressGesture(minimumDuration: 0.7) { Task { await model.syncCheck() } }
                     }
                 }
                 .padding(10)

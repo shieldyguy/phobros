@@ -126,7 +126,7 @@ final class AudioRig {
     func warm() { start() }
 
     /// Returns once the output has rendered within the last moment (or after 2 s, come what may).
-    private func waitUntilRendering() {
+    fileprivate func waitUntilRendering() {
         let fresh = AVAudioTime.hostTime(forSeconds: 0.2)
         let limit = mach_absolute_time() + AVAudioTime.hostTime(forSeconds: 2)
         while mach_absolute_time() < limit {
@@ -416,5 +416,81 @@ enum BaseAudio {
             left -= Int64(n)
         }
         return true
+    }
+}
+
+// MARK: - Sync check
+
+extension AudioRig {
+    /// Plays six clicks and listens for them through the mic, with exactly the clock arithmetic a
+    /// take uses: scheduled at a host time, heard `outputLatency` later, found in a mic file whose
+    /// first sample is stamped. The answer is how far off a take lands on this route, measured
+    /// rather than believed. Hold an earbud against the phone's mic while it runs.
+    @MainActor
+    func syncCheck() async -> String {
+        let s = AVAudioSession.sharedInstance()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("sync-check.caf")
+        try? FileManager.default.removeItem(at: url)
+        stopPlayers()
+        guard beginCapture(to: url) else { return "sync check: no mic" }
+
+        let rate = 48_000.0
+        let clicks = [0.30, 0.55, 0.93, 1.21, 1.72, 2.05] // uneven, so only one alignment fits
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1)!
+        let frames = AVAudioFrameCount((clicks.last! + 0.2) * rate)
+        guard let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: frames), let p = buf.floatChannelData?[0] else {
+            _ = endCapture()
+            return "sync check: no buffer"
+        }
+        buf.frameLength = frames
+        for i in 0..<Int(frames) { p[i] = 0 }
+        for c in clicks {
+            let at = Int(c * rate)
+            for i in 0..<Int(0.004 * rate) { p[at + i] = 0.9 * Float(sin(2 * Double.pi * 3_000 * Double(i) / rate)) }
+        }
+        let node = AVAudioPlayerNode()
+        engine.attach(node)
+        engine.connect(node, to: engine.mainMixerNode, format: fmt)
+        let t0 = CACurrentMediaTime()
+        waitUntilRendering()
+        let waited = CACurrentMediaTime() - t0
+        let host = mach_absolute_time() + AVAudioTime.hostTime(forSeconds: 0.3)
+        let out = s.outputLatency, inp = s.inputLatency
+        node.scheduleBuffer(buf, at: nil, options: [], completionHandler: nil)
+        node.play(at: AVAudioTime(hostTime: host))
+        try? await Task.sleep(nanoseconds: UInt64((clicks.last! + 2.0) * 1_000_000_000))
+        node.stop()
+        engine.detach(node)
+
+        guard let take = endCapture(), let file = try? AVAudioFile(forReading: take.url), file.length > 0,
+              let mic = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)),
+              (try? file.read(into: mic)) != nil, let x = mic.floatChannelData?[0] else {
+            return "sync check: nothing recorded"
+        }
+        let micRate = file.processingFormat.sampleRate
+        let n = Int(mic.frameLength)
+        var energy = [Double](repeating: 0, count: n + 1) // running sum of x squared
+        for i in 0..<n { energy[i + 1] = energy[i] + Double(x[i]) * Double(x[i]) }
+        func heard(_ from: Double, _ len: Double) -> Double {
+            let a = min(n, max(0, Int(from * micRate))), b = min(n, max(0, Int((from + len) * micRate)))
+            return energy[b] - energy[a]
+        }
+        // Where buffer second zero should sit in the mic file, if every reported number is true.
+        let zero = CMClockMakeHostTimeFromSystemUnits(host).seconds + out - take.start.seconds
+        var best = (off: 0.0, score: -1.0)
+        var scores: [Double] = []
+        var off = -0.25
+        while off <= 1.6 {
+            let sc = clicks.reduce(0.0) { $0 + heard(zero + $1 + off, 0.006) }
+            scores.append(sc)
+            if sc > best.score { best = (off, sc) }
+            off += 0.001
+        }
+        let typical = scores.sorted()[scores.count / 2]
+        let port = s.currentRoute.outputs.first
+        let route = "\(port?.portName ?? "?") (\(port?.portType.rawValue ?? "?"))"
+        let numbers = String(format: "says out %.0f in %.0f ms · waited %.0f ms · %@", out * 1000, inp * 1000, waited * 1000, route)
+        guard best.score > 8 * max(typical, 1e-9) else { return "sync check: couldn't hear the clicks · " + numbers }
+        return String(format: "sync check: takes land %+.0f ms off · ", best.off * 1000) + numbers
     }
 }
