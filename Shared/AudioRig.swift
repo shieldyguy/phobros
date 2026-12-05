@@ -37,7 +37,19 @@ final class AudioRig {
     }
 
     /// Seconds between a sample leaving the engine and being heard on the current route.
-    var outputLatency: Double { AVAudioSession.sharedInstance().outputLatency }
+    /// The route's reported figure plus your adjustment for these particular headphones.
+    var outputLatency: Double { AVAudioSession.sharedInstance().outputLatency + correction }
+
+    /// What to add to the latency the current output reports, in seconds. Kept per device, so
+    /// AirPods, a wired pair and a Bluetooth set that under-reports each have their own.
+    var correction: Double {
+        get { AudioRig.routeKey.map { UserDefaults.standard.double(forKey: $0) } ?? 0 }
+        set { if let k = AudioRig.routeKey { UserDefaults.standard.set(newValue, forKey: k) } }
+    }
+
+    private static var routeKey: String? {
+        AVAudioSession.sharedInstance().currentRoute.outputs.first.map { "sync." + $0.uid }
+    }
 
     // MARK: Sources
 
@@ -426,13 +438,21 @@ extension AudioRig {
     /// take uses: scheduled at a host time, heard `outputLatency` later, found in a mic file whose
     /// first sample is stamped. The answer is how far off a take lands on this route, measured
     /// rather than believed. Hold an earbud against the phone's mic while it runs.
+    struct SyncCheck { let text: String; let off: Double? }
+
     @MainActor
-    func syncCheck() async -> String {
+    func syncCheck() async -> SyncCheck {
+        let (text, off) = await runSyncCheck()
+        return SyncCheck(text: text, off: off)
+    }
+
+    @MainActor
+    private func runSyncCheck() async -> (String, Double?) {
         let s = AVAudioSession.sharedInstance()
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("sync-check.caf")
         try? FileManager.default.removeItem(at: url)
         stopPlayers()
-        guard beginCapture(to: url) else { return "sync check: no mic" }
+        guard beginCapture(to: url) else { return ("no mic", nil) }
 
         let rate = 48_000.0
         let clicks = [0.30, 0.55, 0.93, 1.21, 1.72, 2.05] // uneven, so only one alignment fits
@@ -440,7 +460,7 @@ extension AudioRig {
         let frames = AVAudioFrameCount((clicks.last! + 0.2) * rate)
         guard let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: frames), let p = buf.floatChannelData?[0] else {
             _ = endCapture()
-            return "sync check: no buffer"
+            return ("no buffer", nil)
         }
         buf.frameLength = frames
         for i in 0..<Int(frames) { p[i] = 0 }
@@ -455,7 +475,7 @@ extension AudioRig {
         waitUntilRendering()
         let waited = CACurrentMediaTime() - t0
         let host = mach_absolute_time() + AVAudioTime.hostTime(forSeconds: 0.3)
-        let out = s.outputLatency, inp = s.inputLatency
+        let said = s.outputLatency, out = outputLatency, inp = s.inputLatency
         node.scheduleBuffer(buf, at: nil, options: [], completionHandler: nil)
         node.play(at: AVAudioTime(hostTime: host))
         try? await Task.sleep(nanoseconds: UInt64((clicks.last! + 2.0) * 1_000_000_000))
@@ -465,7 +485,7 @@ extension AudioRig {
         guard let take = endCapture(), let file = try? AVAudioFile(forReading: take.url), file.length > 0,
               let mic = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)),
               (try? file.read(into: mic)) != nil, let x = mic.floatChannelData?[0] else {
-            return "sync check: nothing recorded"
+            return ("nothing recorded", nil)
         }
         let micRate = file.processingFormat.sampleRate
         let n = Int(mic.frameLength)
@@ -489,8 +509,9 @@ extension AudioRig {
         let typical = scores.sorted()[scores.count / 2]
         let port = s.currentRoute.outputs.first
         let route = "\(port?.portName ?? "?") (\(port?.portType.rawValue ?? "?"))"
-        let numbers = String(format: "says out %.0f in %.0f ms · waited %.0f ms · %@", out * 1000, inp * 1000, waited * 1000, route)
-        guard best.score > 8 * max(typical, 1e-9) else { return "sync check: couldn't hear the clicks · " + numbers }
-        return String(format: "sync check: takes land %+.0f ms off · ", best.off * 1000) + numbers
+        _ = (waited, inp, route)
+        let numbers = String(format: "(headphones say %.0f ms, adjusted %+.0f)", said * 1000, (out - said) * 1000)
+        guard best.score > 8 * max(typical, 1e-9) else { return ("couldn't hear the clicks " + numbers, nil) }
+        return (String(format: "takes land %+.0f ms off ", best.off * 1000) + numbers, best.off)
     }
 }

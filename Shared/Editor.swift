@@ -36,6 +36,11 @@ final class EditorModel: ObservableObject {
     @Published private(set) var headphones = false
     /// You sent the sound to the phone speaker with headphones connected.
     @Published private(set) var onSpeaker = false
+    /// Sync settings: the connected output, your adjustment for it, and the last check.
+    @Published private(set) var outputName = ""
+    @Published private(set) var adjustmentMs = 0
+    @Published private(set) var syncLine = ""
+    @Published private(set) var measuredMs: Int?
     /// Trim, as in Photos: where the finished video starts and ends. Nothing is cut; playback
     /// and Save/Send honor it. `trimOut` nil means the end, wherever that is.
     @Published private(set) var trimIn: Double = 0
@@ -134,6 +139,7 @@ final class EditorModel: ObservableObject {
         if phase != .recording { applyMic() }
         let speaker = AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .builtInSpeaker }
         speakerWarning = speaker
+        refreshSync()
         if !speaker {
             headphones = true
             onSpeaker = false
@@ -148,10 +154,32 @@ final class EditorModel: ObservableObject {
         guard phase == .idle else { return }
         pauseTransport()
         phase = .working
-        status = "sync check: turn it up and hold an earbud on the phone's mic"
-        let result = await rig.syncCheck()
+        syncLine = "listening…"
+        measuredMs = nil
+        let r = await rig.syncCheck()
         phase = .idle
-        status = result
+        syncLine = r.text
+        measuredMs = r.off.map { Int(($0 * 1000).rounded()) }
+    }
+
+    /// Your adjustment for the headphones that are connected right now, in milliseconds.
+    func setAdjustment(ms: Int) {
+        pauseTransport()
+        rig.correction = Double(ms) / 1000
+        measuredMs = nil
+        syncLine = ""
+        refreshSync()
+    }
+
+    /// Folds what the sync check just measured into the adjustment.
+    func applyMeasured() {
+        guard let m = measuredMs else { return }
+        setAdjustment(ms: adjustmentMs + m)
+    }
+
+    func refreshSync() {
+        adjustmentMs = Int((rig.correction * 1000).rounded())
+        outputName = AVAudioSession.sharedInstance().currentRoute.outputs.first?.portName ?? ""
     }
 
     /// Phone speaker or back to the headphones, which stay connected either way.
@@ -1117,6 +1145,72 @@ struct RecordButton: View {
     }
 }
 
+/// Sync for the headphones that are connected: check it, and adjust it until the check reads zero.
+struct SyncSheet: View {
+    @ObservedObject var model: EditorModel
+    @State private var typed = ""
+    @FocusState private var typing: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text(model.outputName.isEmpty ? "Sync" : model.outputName)
+                .font(Theme.font(18, bold: true)).foregroundStyle(Theme.ink)
+            HStack(spacing: 10) {
+                Text("adjust").font(Theme.font(15)).foregroundStyle(Theme.muted)
+                TextField("0", text: $typed)
+                    .keyboardType(.numbersAndPunctuation)
+                    .focused($typing)
+                    .multilineTextAlignment(.trailing)
+                    .font(Theme.font(17, bold: true)).foregroundStyle(Theme.ink)
+                    .frame(width: 84)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(Theme.dune, in: RoundedRectangle(cornerRadius: 8))
+                    .onSubmit { set() }
+                Text("ms").font(Theme.font(15)).foregroundStyle(Theme.muted)
+                Spacer()
+                Button("Set") { set() }.font(Theme.font(15, bold: true)).foregroundStyle(Theme.now)
+            }
+            HStack(spacing: 12) {
+                Button { typing = false; Task { await model.syncCheck() } } label: {
+                    Text("Sync check")
+                        .font(Theme.font(15, bold: true)).foregroundStyle(Theme.now)
+                        .padding(.horizontal, 20).padding(.vertical, 8)
+                        .background(Theme.dune, in: Capsule())
+                }
+                .disabled(model.phase != .idle)
+                if let m = model.measuredMs, m != 0 {
+                    Button {
+                        model.applyMeasured()
+                        typed = String(model.adjustmentMs)
+                    } label: {
+                        Text("Use it")
+                            .font(Theme.font(15, bold: true)).foregroundStyle(Theme.sand)
+                            .padding(.horizontal, 20).padding(.vertical, 8)
+                            .background(Theme.now, in: Capsule())
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            if !model.syncLine.isEmpty {
+                Text(model.syncLine).font(Theme.font(14)).foregroundStyle(Theme.ink)
+            }
+            Text("Volume up, one ear of the headphones held on the bottom of the phone. Six clicks. Zero is perfect; a bigger adjust number moves your takes earlier.")
+                .font(Theme.font(13)).foregroundStyle(Theme.muted)
+            Spacer()
+        }
+        .padding(22)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.sand.ignoresSafeArea())
+        .onAppear { model.refreshSync(); typed = String(model.adjustmentMs) }
+    }
+
+    private func set() {
+        typing = false
+        model.setAdjustment(ms: Int(typed.trimmingCharacters(in: .whitespaces)) ?? 0)
+        typed = String(model.adjustmentMs)
+    }
+}
+
 struct EditorView: View {
     @ObservedObject var model: EditorModel
     /// Messages extension drops the file in the thread; nil means the share sheet.
@@ -1126,6 +1220,7 @@ struct EditorView: View {
     @State private var flash = false
     /// The camera is the big picture and the video is in the corner.
     @State private var cameraBig = false
+    @State private var showSync = false
 
     var body: some View {
         VStack(spacing: 12) {
@@ -1173,6 +1268,7 @@ struct EditorView: View {
             .receive(on: DispatchQueue.main)) { _ in model.refreshRoute() }
         .onDisappear { model.stopCamera() }
         .sheet(item: $share) { item in ShareSheet(items: [item.url]) }
+        .sheet(isPresented: $showSync) { SyncSheet(model: model).presentationDetents([.medium]) }
     }
 
     /// The video you're dubbing onto (or the photo).
@@ -1274,14 +1370,19 @@ struct EditorView: View {
                             Button { if !model.onSpeaker { model.toggleSpeaker() } } label: {
                                 if model.onSpeaker { Label("Phone speaker", systemImage: "checkmark") } else { Text("Phone speaker") }
                             }
-                            Divider()
-                            Button("Sync check") { Task { await model.syncCheck() } }
                         } label: { roundButton(model.onSpeaker ? "speaker.wave.2.fill" : "headphones") }
                     }
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                 .zIndex(2)
+            }
+            if model.phase != .recording {
+                Button { showSync = true } label: { roundButton("gearshape") }
+                    .buttonStyle(.plain)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .zIndex(2)
             }
             if model.phase == .working {
                 ProgressView().tint(.white).frame(maxWidth: .infinity, maxHeight: .infinity).zIndex(2)
