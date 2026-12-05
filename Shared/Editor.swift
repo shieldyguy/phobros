@@ -1266,10 +1266,17 @@ struct EditorView: View {
                     }
                     if model.headphones {
                         // Shows where the sound is going; tap for the other.
-                        // Tap for the other; hold for the sync check.
-                        roundButton(model.onSpeaker ? "speaker.wave.2.fill" : "headphones")
-                            .onTapGesture { model.toggleSpeaker() }
-                            .onLongPressGesture(minimumDuration: 0.7) { Task { await model.syncCheck() } }
+                        // Where the sound goes, and the sync check.
+                        Menu {
+                            Button { if model.onSpeaker { model.toggleSpeaker() } } label: {
+                                if model.onSpeaker { Text("Headphones") } else { Label("Headphones", systemImage: "checkmark") }
+                            }
+                            Button { if !model.onSpeaker { model.toggleSpeaker() } } label: {
+                                if model.onSpeaker { Label("Phone speaker", systemImage: "checkmark") } else { Text("Phone speaker") }
+                            }
+                            Divider()
+                            Button("Sync check") { Task { await model.syncCheck() } }
+                        } label: { roundButton(model.onSpeaker ? "speaker.wave.2.fill" : "headphones") }
                     }
                 }
                 .padding(10)
