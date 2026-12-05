@@ -1117,10 +1117,17 @@ struct EditorView: View {
             } else {
                 PlayerLayerView(player: model.player)
             }
-            if model.phase == .recording && model.hasBase && model.cameraReady {
+            if (model.hasBase || model.hasPending) && model.cameraReady {
+                // Always looking through the camera, like a camera app: frame the shot before you
+                // record. The rim turns paprika while it is rolling.
                 CameraPreview(session: model.capture.session)
-                    .frame(width: 96, height: 160)
+                    .frame(width: 112, height: 187)
                     .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 10)
+                            .stroke(model.phase == .recording ? Theme.rec : .white.opacity(0.5),
+                                    lineWidth: model.phase == .recording ? 3 : 1)
+                    }
                     .padding(8)
             }
             if model.cameraReady {
