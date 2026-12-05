@@ -10,6 +10,7 @@ struct LibraryView: View {
     /// What the editor currently holds (asset id, or "fresh"). Going back never clears it.
     @State private var current: String?
     @State private var askDiscard = false
+    @State private var showSync = false
     @State private var queued: (id: String, load: () async -> Base)?
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 3)
 
@@ -45,10 +46,14 @@ struct LibraryView: View {
             .background(Theme.sand)
             .navigationTitle("Phobros")
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { showSync = true } label: { Image(systemName: "gearshape") }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { request("fresh") { .none } } label: { Image(systemName: "camera") }
                 }
             }
+            .sheet(isPresented: $showSync) { SyncSheet(model: editor).presentationDetents([.medium]) }
             .navigationDestination(isPresented: $editing) {
                 EditorView(model: editor)
                     .navigationBarTitleDisplayMode(.inline)

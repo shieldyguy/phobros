@@ -177,6 +177,13 @@ final class EditorModel: ObservableObject {
         setAdjustment(ms: adjustmentMs + m)
     }
 
+    /// Gets the sound route and the mic ready for a sync check from outside the editor.
+    func prepareSync() async {
+        configureAudioSession()
+        _ = await AVAudioApplication.requestRecordPermission()
+        refreshSync()
+    }
+
     func refreshSync() {
         adjustmentMs = Int((rig.correction * 1000).rounded())
         outputName = AVAudioSession.sharedInstance().currentRoute.outputs.first?.portName ?? ""
@@ -1201,7 +1208,11 @@ struct SyncSheet: View {
         .padding(22)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Theme.sand.ignoresSafeArea())
-        .onAppear { model.refreshSync(); typed = String(model.adjustmentMs) }
+        .task {
+            await model.prepareSync()
+            typed = String(model.adjustmentMs)
+        }
+        .onChange(of: model.outputName) { _, _ in typed = String(model.adjustmentMs) }
     }
 
     private func set() {
@@ -1377,7 +1388,8 @@ struct EditorView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                 .zIndex(2)
             }
-            if model.phase != .recording {
+            if model.phase != .recording, onClose != nil {
+                // In Messages there is no library screen to hold it.
                 Button { showSync = true } label: { roundButton("gearshape") }
                     .buttonStyle(.plain)
                     .padding(10)
