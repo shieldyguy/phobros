@@ -403,8 +403,7 @@ final class EditorModel: ObservableObject {
     @discardableResult
     private func startPlayback(from t: Double, lead: Double = 0.15) -> CMTime? {
         guard player.currentItem != nil else { return nil }
-        let host = mach_absolute_time() + AVAudioTime.hostTime(forSeconds: lead)
-        rig.play(from: t, atHost: host)
+        let host = rig.play(from: t, lead: lead) ?? mach_absolute_time() + AVAudioTime.hostTime(forSeconds: lead)
         let heard = CMClockMakeHostTimeFromSystemUnits(host)
             + CMTime(seconds: rig.outputLatency, preferredTimescale: 1_000_000_000)
         player.setRate(1, time: CMTime(seconds: t, preferredTimescale: 48_000), atHostTime: heard)
@@ -476,6 +475,7 @@ final class EditorModel: ObservableObject {
             }
         }
         capture.startRunning()
+        rig.warm()
     }
 
     func stopCamera() {
@@ -513,7 +513,9 @@ final class EditorModel: ObservableObject {
         rig.beginCapture(to: Scratch.file("take-\(id).caf"))
         if player.rate == 0 || anchor == nil {
             pauseTransport()
-            configureAudioSession()
+            // The session is set up when the camera starts and on route changes. Touching it here,
+            // a moment before playback starts, can stall the route just as the start time passes.
+            if AVAudioSession.sharedInstance().category != .playAndRecord { configureAudioSession() }
             let hasTimeline = player.currentItem != nil
             if hasTimeline, playhead < duration - 0.05 { startPlayback(from: playhead) }
             recordPunch = CMTime(seconds: hasTimeline ? playhead : 0, preferredTimescale: 48_000)

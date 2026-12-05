@@ -87,11 +87,19 @@ final class AudioRig {
 
     // MARK: Playback
 
-    /// Starts playback so timeline second `t` leaves the engine at `host`
-    /// (and is heard `outputLatency` after that).
-    func play(from t: Double, atHost host: UInt64) {
+    /// Starts playback `lead` seconds from now and returns the host time at which timeline second
+    /// `t` leaves the engine (it is heard `outputLatency` after that).
+    ///
+    /// The start time is only chosen once the hardware is really pulling audio. A player whose
+    /// start time has already passed doesn't skip ahead, it starts from the top, late, and still
+    /// reports that it started on time (measured: scripts/repro/latestart.swift). So an engine
+    /// that is still spinning up, as on a Bluetooth route, must never be handed a start time.
+    @discardableResult
+    func play(from t: Double, lead: Double) -> UInt64? {
         stopPlayers()
-        guard start() else { return }
+        guard start() else { return nil }
+        waitUntilRendering()
+        let host = mach_absolute_time() + AVAudioTime.hostTime(forSeconds: lead)
         let when = AVAudioTime(hostTime: host)
         if let f = baseFile { schedule(baseNode, f, fileTime: t, host: host, start: when) }
         for k in takes {
@@ -110,6 +118,21 @@ final class AudioRig {
                 any = true
             }
             if any { k.node.play(at: when) }
+        }
+        return host
+    }
+
+    /// Gets the engine going ahead of time, so pressing play or record never waits on it.
+    func warm() { start() }
+
+    /// Returns once the output has rendered within the last moment (or after 2 s, come what may).
+    private func waitUntilRendering() {
+        let fresh = AVAudioTime.hostTime(forSeconds: 0.2)
+        let limit = mach_absolute_time() + AVAudioTime.hostTime(forSeconds: 2)
+        while mach_absolute_time() < limit {
+            if let last = engine.outputNode.lastRenderTime, last.isHostTimeValid,
+               last.hostTime + fresh > mach_absolute_time() { return }
+            usleep(4_000)
         }
     }
 
