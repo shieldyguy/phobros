@@ -6,6 +6,7 @@ import Foundation
 var seed: UInt64 = 0x9E3779B97F4A7C15
 func rnd() -> Float { seed = seed &* 6364136223846793005 &+ 1442695040888963407; return Float(Int64(bitPattern: seed >> 11) % 2_000_001) / 1_000_000 - 1 }
 
+setvbuf(stdout, nil, _IONBF, 0)
 let rate = Bleed.rate
 let n = Int(rate * 20)
 
@@ -42,7 +43,7 @@ func take(ref: [Float], leakDB: Double?, delay: Double, room: Float, loud: Bool)
         let g = Float(pow(10, leakDB / 20)), d = Int(delay * rate)
         // A leak is thin and coloured, not a clean copy: a one-pole highpass stands in for that.
         var prevIn: Float = 0, prevOut: Float = 0
-        for i in max(0, d)..<n {
+        for i in max(0, d)..<min(n, n + d) {
             let s = ref[i - d]
             let hp = 0.9 * (prevOut + s - prevIn)
             prevIn = s; prevOut = hp
