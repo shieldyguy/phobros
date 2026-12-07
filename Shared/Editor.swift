@@ -1237,6 +1237,12 @@ struct SyncSheet: View {
     }
 }
 
+/// Holding the screen on is only something the app itself can do (not the Messages extension),
+/// so the app plugs it in here at launch.
+@MainActor enum Screen {
+    static var keepAwake: (Bool) -> Void = { _ in }
+}
+
 struct EditorView: View {
     @ObservedObject var model: EditorModel
     /// Messages extension drops the file in the thread; nil means the share sheet.
@@ -1292,7 +1298,9 @@ struct EditorView: View {
         .task { await model.startCamera() }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
             .receive(on: DispatchQueue.main)) { _ in model.refreshRoute() }
-        .onDisappear { model.stopCamera() }
+        .onDisappear { model.stopCamera(); Screen.keepAwake(false) }
+        // The screen doesn't dim or lock on its own while a take is rolling or a save is rendering.
+        .onChange(of: model.phase) { _, phase in Screen.keepAwake(phase != .idle) }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
             .merge(with: NotificationCenter.default.publisher(for: .NSExtensionHostDidEnterBackground))) { _ in
             Task { await model.leave() }
